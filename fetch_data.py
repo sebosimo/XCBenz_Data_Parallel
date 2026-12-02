@@ -158,6 +158,10 @@ def download_file(url, target_path, max_retries=3):
         max_retries=max_retries,
     )
 def fetch_variable_file(collection, variable, reference_datetime, horizon, target_path):
+    def download_snow(url, path):
+        return download_stac_file(url, path, policy=CH1_POLICY, log=log, max_retries=1,
+                                  deadline_seconds=5, request_timeout_seconds=3)
+
     return fetch_stac_variable_file(
         api=ogd_api,
         policy=CH1_POLICY,
@@ -167,7 +171,7 @@ def fetch_variable_file(collection, variable, reference_datetime, horizon, targe
         horizon=horizon,
         target_path=target_path,
         log=log,
-        downloader=download_file,
+        downloader=download_snow if variable == "H_SNOW" else download_file,
     )
 def has_profile_horizon(reference_datetime, horizon):
     return probe_stac_profile_horizon(

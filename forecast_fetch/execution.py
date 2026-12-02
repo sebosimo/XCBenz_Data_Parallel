@@ -5,8 +5,11 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import queue
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from threading import Thread
 from typing import Any, Callable
 
 import numpy as np
@@ -21,6 +24,7 @@ from wind_directions import WindDirectionAccumulator
 
 from .config import FetchStartupConfig
 from .planning import ModelFetchPolicy, ProductSelection
+from .profiles import PreselectedPointProfiles, extract_point_profiles
 
 
 LogFunction = Callable[[str, str], None]
@@ -124,6 +128,130 @@ def _fetch_group(
 
 def _start_message(model: str) -> str:
     return "Main start..." if model == "ch1" else "=== CH2 Data Fetcher Start ==="
+
+
+OPTIONAL_SNOW_MAX_PENDING = 2
+OPTIONAL_SNOW_FINALIZE_TIMEOUT_SECONDS = 15.0
+
+
+class _OptionalSnowWorker:
+    """Single-threaded bounded snow fetcher that never blocks ordinary forecast progress."""
+
+    def __init__(self, runtime: FetchRuntime, grid: Any, reference_time: datetime.datetime, tag: str) -> None:
+        self._runtime = runtime
+        self._grid = grid
+        self._reference_time = reference_time
+        self._tag = tag
+        self._requests: queue.Queue[int | None] = queue.Queue(maxsize=OPTIONAL_SNOW_MAX_PENDING)
+        self._results: queue.Queue[tuple[int, Any, Exception | None]] = queue.Queue()
+        self._in_flight = 0
+        self._thread = Thread(target=self._run, daemon=True, name="optional-snow")
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            horizon = self._requests.get()
+            if horizon is None:
+                return
+            try:
+                paths = _fetch_group(
+                    self._runtime,
+                    variables=("H_SNOW",),
+                    reference_time=self._reference_time,
+                    horizon=horizon,
+                    tag=self._tag,
+                    owner="regional",
+                )
+                fields, _ = _decode_fields(
+                    paths,
+                    grid=self._grid,
+                    horizon=horizon,
+                    policy=self._runtime.policy,
+                    log=self._runtime.log,
+                    owner="regional",
+                )
+                snow = fields["H_SNOW"].values if "H_SNOW" in fields else None
+                self._results.put((horizon, snow, None))
+            except Exception as exc:
+                self._results.put((horizon, None, exc))
+
+    def submit(self, horizon: int) -> bool:
+        try:
+            self._requests.put_nowait(horizon)
+        except queue.Full:
+            return False
+        self._in_flight += 1
+        return True
+
+    def _apply(self, item: tuple[int, Any, Exception | None], regional: Any, log: LogFunction) -> None:
+        horizon, snow, exc = item
+        self._in_flight = max(0, self._in_flight - 1)
+        if exc is not None:
+            log(f"Optional regional snow unavailable at H{horizon:03d}: {exc}", "WARNING")
+            return
+        if snow is not None and regional is not None:
+            try:
+                regional.append_snow(horizon, snow)
+            except Exception as append_exc:
+                log(f"Optional regional snow unavailable at H{horizon:03d}: {append_exc}", "WARNING")
+
+    def drain(self, regional: Any, log: LogFunction) -> None:
+        while True:
+            try:
+                item = self._results.get_nowait()
+            except queue.Empty:
+                return
+            self._apply(item, regional, log)
+
+    def finish(self, regional: Any, log: LogFunction, *, timeout: float | None = None) -> None:
+        self.drain(regional, log)
+        budget = OPTIONAL_SNOW_FINALIZE_TIMEOUT_SECONDS if timeout is None else max(0.0, float(timeout))
+        deadline = time.monotonic() + budget
+        while self._in_flight > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                log(
+                    f"Optional regional snow timed out waiting for {self._in_flight} pending horizon(s)",
+                    "WARNING",
+                )
+                break
+            try:
+                item = self._results.get(timeout=remaining)
+            except queue.Empty:
+                log(
+                    f"Optional regional snow timed out waiting for {self._in_flight} pending horizon(s)",
+                    "WARNING",
+                )
+                break
+            self._apply(item, regional, log)
+        try:
+            self._requests.put_nowait(None)
+        except queue.Full:
+            pass
+
+
+def _grid_coord_stub(grid: Any, sample: Any) -> Any:
+    if grid is not None and "lat" in grid and "lon" in grid:
+        lat = np.asarray(grid["lat"])
+        lon = np.asarray(grid["lon"])
+        return xr.DataArray(
+            lat,
+            dims=("values",),
+            coords={"latitude": ("values", lat), "longitude": ("values", lon)},
+        )
+    if sample is not None and hasattr(sample, "coords"):
+        lat_name = "latitude" if "latitude" in sample.coords else "lat"
+        lon_name = "longitude" if "longitude" in sample.coords else "lon"
+        if lat_name in sample.coords and lon_name in sample.coords:
+            dim = sample[lat_name].dims[0]
+            lat = sample[lat_name].values
+            lon = sample[lon_name].values
+            return xr.DataArray(
+                lat,
+                dims=(dim,),
+                coords={lat_name: (dim, lat), lon_name: (dim, lon)},
+            )
+    return None
 
 
 def _complete_message(model: str) -> str:
@@ -241,6 +369,20 @@ def execute_fetch(runtime: FetchRuntime, startup: FetchStartupConfig) -> None:
         profile_buffers = {} if startup.profile_mode == "direct-chunk" else None
         location_indices_cache = None
         height_cache = {} if startup.profile_mode == "direct-chunk" else None
+        regional = None
+        if startup.regional_grid is not None:
+            try:
+                from .regional_columns import RegionalColumns
+
+                regional = RegionalColumns(
+                    startup.regional_grid, startup.regional_columns, model, tag,
+                    startup.horizon_start, run_horizon_end, grid, hhl, locations,
+                    attempt=startup.regional_attempt,
+                    skip_dark_hours=startup.regional_skip_dark_hours,
+                    log=log,
+                )
+            except Exception as exc:
+                log(f"Regional column capture could not start for {model} {tag}: {exc}", "WARNING")
 
         horizontal_geometry = (
             HorizontalMapGeometry(wind_config)
@@ -320,10 +462,20 @@ def execute_fetch(runtime: FetchRuntime, startup: FetchStartupConfig) -> None:
             tag,
             startup.horizon_start,
         )
+        radiation_steps = {
+            name: startup.horizon_start - 1
+            for name, value in previous_radiation.items() if value is not None
+        }
         prefetch_enabled = startup.horizon_fetch_batch and startup.prefetch_next_horizon
         prefetch_executor = ThreadPoolExecutor(max_workers=1) if prefetch_enabled else None
         prefetch_future = None
         prefetch_horizon = None
+        optional_snow = (
+            _OptionalSnowWorker(runtime, grid, reference_time, tag)
+            if regional is not None
+            else None
+        )
+        coord_stub = None
 
         def fetch_horizon_batch(horizon: int) -> dict[str, str]:
             plan = policy.horizon_plan(
@@ -357,6 +509,12 @@ def execute_fetch(runtime: FetchRuntime, startup: FetchStartupConfig) -> None:
                 sunrain_accumulator.seed_previous_raw(rain_seed.get("TOT_PREC"))
 
         for horizon in range(startup.horizon_start, run_horizon_end + 1):
+            if optional_snow is not None:
+                optional_snow.drain(regional, log)
+                needs_snow = getattr(regional, "needs_snow", None)
+                if regional is not None and (needs_snow is None or needs_snow(horizon)):
+                    if not optional_snow.submit(horizon):
+                        log(f"Optional regional snow queue full at H{horizon:03d}; skipping", "WARNING")
             fields = {"HHL": hhl} if hhl is not None else {}
             has_new_data = False
             plan = policy.horizon_plan(
@@ -391,16 +549,63 @@ def execute_fetch(runtime: FetchRuntime, startup: FetchStartupConfig) -> None:
                     owner="primary",
                 )
 
-            decoded_fields, decoded_success = _decode_fields(
-                downloaded_fields,
-                grid=grid,
-                horizon=horizon,
-                policy=policy,
-                log=log,
-                owner="primary",
-            )
-            fields.update(decoded_fields)
-            has_new_data = has_new_data or decoded_success
+            decoded_fields: dict[str, Any] = {}
+            if startup.release_profile_only_fields:
+                streamed_vars = tuple(v for v in ("T", "P", "QV") if v in downloaded_fields)
+                retained_downloads = {
+                    variable: path
+                    for variable, path in downloaded_fields.items()
+                    if variable not in streamed_vars
+                }
+                for variable in streamed_vars:
+                    decoded_one, one_success = _decode_fields(
+                        {variable: downloaded_fields[variable]},
+                        grid=grid,
+                        horizon=horizon,
+                        policy=policy,
+                        log=log,
+                        owner="primary",
+                    )
+                    has_new_data = has_new_data or one_success
+                    field_data = decoded_one.pop(variable, None)
+                    if field_data is None:
+                        continue
+                    if location_indices_cache is None and hasattr(field_data, "dims"):
+                        location_indices_cache = runtime.location_indices(field_data, locations)
+                    if regional is not None:
+                        try:
+                            regional.append(horizon, {variable: field_data}, {})
+                        except Exception as exc:
+                            log(
+                                f"Regional column capture failed for {model} {tag} H{horizon:03d}: {exc}",
+                                "WARNING",
+                            )
+                            regional = None
+                    if startup.profile_mode == "direct-chunk" and location_indices_cache is not None:
+                        fields[variable] = extract_point_profiles(field_data, location_indices_cache)
+                    field_data = None
+                if retained_downloads:
+                    decoded_fields, decoded_success = _decode_fields(
+                        retained_downloads,
+                        grid=grid,
+                        horizon=horizon,
+                        policy=policy,
+                        log=log,
+                        owner="primary",
+                    )
+                    fields.update(decoded_fields)
+                    has_new_data = has_new_data or decoded_success
+            else:
+                decoded_fields, decoded_success = _decode_fields(
+                    downloaded_fields,
+                    grid=grid,
+                    horizon=horizon,
+                    policy=policy,
+                    log=log,
+                    owner="primary",
+                )
+                fields.update(decoded_fields)
+                has_new_data = has_new_data or decoded_success
             sample_field = next(
                 (value for value in fields.values() if value is not None and hasattr(value, "dims")),
                 None,
@@ -478,7 +683,11 @@ def execute_fetch(runtime: FetchRuntime, startup: FetchStartupConfig) -> None:
                 if sample_field is None:
                     sample_field = cloud_sample_field
 
+            if sample_field is None and coord_stub is not None:
+                sample_field = coord_stub
+
             radiation_scalars: dict[str, Any] = {}
+            regional_radiation: dict[str, Any] = {}
             downloaded_radiation: dict[str, str] = {}
             raw_data = None
             previous_raw = None
@@ -517,6 +726,10 @@ def execute_fetch(runtime: FetchRuntime, startup: FetchStartupConfig) -> None:
                         else:
                             deaccumulated = raw_data - previous_raw
                         radiation_scalars[variable] = np.maximum(deaccumulated, 0.0)
+                        if regional is not None and variable in policy.radiation_average_variables:
+                            if horizon == 1 or radiation_steps.get(variable) == horizon - 1:
+                                regional_radiation[variable] = radiation_scalars[variable]
+                            radiation_steps[variable] = horizon
                         previous_radiation[variable] = raw_data
                     except Exception as exc:
                         model_prefix = "CH2 " if model == "ch2" else ""
@@ -528,6 +741,18 @@ def execute_fetch(runtime: FetchRuntime, startup: FetchStartupConfig) -> None:
                     finally:
                         if os.path.exists(temporary_path):
                             os.remove(temporary_path)
+
+            if regional is not None:
+                try:
+                    regional_fields = {
+                        key: value
+                        for key, value in fields.items()
+                        if not isinstance(value, PreselectedPointProfiles)
+                    }
+                    regional.append(horizon, regional_fields, regional_radiation)
+                except Exception as exc:
+                    log(f"Regional column capture failed for {model} {tag} H{horizon:03d}: {exc}", "WARNING")
+                    regional = None
 
             if has_new_data:
                 if sample_field is not None and location_indices_cache is None:
@@ -588,6 +813,22 @@ def execute_fetch(runtime: FetchRuntime, startup: FetchStartupConfig) -> None:
                 if wind_accumulator is not None:
                     wind_accumulator.append(fields, horizon, reference_time)
                     direction_accumulator.append(fields, horizon, reference_time)
+                if startup.release_profile_only_fields and hhl is not None:
+                    profiles_ready = (
+                        startup.profile_mode != "direct-chunk"
+                        or (height_cache is not None and len(height_cache) == len(locations))
+                    )
+                    wind_ready = (
+                        (wind_accumulator is None or bool(getattr(wind_accumulator, "prepared", False)))
+                        and (direction_accumulator is None or bool(getattr(direction_accumulator, "prepared", False)))
+                    )
+                    if profiles_ready and wind_ready:
+                        if coord_stub is None:
+                            coord_stub = _grid_coord_stub(
+                                grid,
+                                sample_field if sample_field is not None else hhl,
+                            )
+                        hhl = None
                 horizon_prefix = "CH2 " if model == "ch2" else ""
                 log(f"{horizon_prefix}H+{horizon:0{policy.step_digits}d} done")
                 any_success = True
@@ -602,6 +843,7 @@ def execute_fetch(runtime: FetchRuntime, startup: FetchStartupConfig) -> None:
             rain_scalars.clear()
             cloud_scalars.clear()
             radiation_scalars.clear()
+            regional_radiation.clear()
             downloaded_fields.clear()
             downloaded_rain.clear()
             downloaded_cloud.clear()
@@ -638,6 +880,14 @@ def execute_fetch(runtime: FetchRuntime, startup: FetchStartupConfig) -> None:
                     startup.profile_chunk_id,
                     reference_time,
                 )
+            if regional is not None:
+                try:
+                    if optional_snow is not None:
+                        optional_snow.finish(regional, log)
+                    regional.finalize()
+                    log(f"Regional columns saved to {regional.output}", "NOTICE")
+                except Exception as exc:
+                    log(f"Regional columns could not be saved for {model} {tag}: {exc}", "WARNING")
             break
         yielded = "yielded" if model == "ch2" else "yield"
         log(f"{model_label + ' ' if model == 'ch2' else ''}run {tag} {yielded} no data, trying next available run...")

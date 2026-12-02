@@ -24,12 +24,13 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from pipeline_orchestration.job_plan import PlannedChunk, build_job_plan  # noqa: E402
+from pipeline_orchestration.job_plan import PlannedChunk, build_job_plan, expected_horizon_count  # noqa: E402
 from pipeline_orchestration.model_reuse import (  # noqa: E402
     ModelReuseStore,
     generation_identities,
@@ -874,6 +875,27 @@ def deploy_outputs(args: argparse.Namespace, env: dict[str, str], log_dir: Path,
         )
 
 
+def seal_regional_captures(env: dict[str, str], runs: dict[str, str], attempt: str) -> None:
+    root = env.get("XCBENZ_THERMAL_COLUMNS_DIR", "").strip()
+    if not root or not env.get("XCBENZ_THERMAL_GRID_DIR", "").strip():
+        return
+    models = {part.strip() for part in env.get("XCBENZ_THERMAL_MODELS", "ch2").split(",")}
+    try:
+        from forecast_fetch.regional_columns import seal_capture
+    except Exception as exc:
+        log(f"Regional capture sealing unavailable: {exc}")
+        return
+    for model, run in runs.items():
+        if model in models:
+            try:
+                if seal_capture(Path(root), model, run, expected_horizon_count(model, run) - 1, attempt=attempt):
+                    log(f"Regional capture ready: {model} {run}")
+                else:
+                    log(f"Regional capture incomplete: {model} {run}")
+            except Exception as exc:
+                log(f"Regional capture could not be sealed: {model} {run}: {exc}")
+
+
 def push_data_branch_snapshot(args: argparse.Namespace, env: dict[str, str], log_dir: Path, run_dir: Path) -> None:
     source = REPO_ROOT / "web_exports"
     if not (source / "manifest.json").exists():
@@ -1100,6 +1122,18 @@ def run_pipeline(args: argparse.Namespace) -> int:
     for staging in ("map_chunks", "web_profile_chunks", "web_exports_staging"):
         safe_rmtree(REPO_ROOT / staging)
 
+    capture_attempt = uuid4().hex
+    columns_root = base_env.get("XCBENZ_THERMAL_COLUMNS_DIR", "").strip()
+    if jobs and columns_root and base_env.get("XCBENZ_THERMAL_GRID_DIR", "").strip():
+        try:
+            from forecast_fetch.regional_columns import prune_captures
+
+            prune_captures(Path(columns_root))
+        except Exception as exc:
+            log(f"Regional capture cleanup failed: {exc}")
+        for job in jobs:
+            job.env["XCBENZ_THERMAL_CAPTURE_ATTEMPT"] = capture_attempt
+
     monitor = ResourceMonitor(
         sample_seconds=args.resource_sample_seconds,
         max_cpu_percent=args.max_cpu_percent,
@@ -1140,6 +1174,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     log(f"model reuse receipt skipped for {model}: {type(error).__name__}")
         if deploy:
             deploy_outputs(args, base_env, log_dir, py)
+            fetched = {"ch1": latest_ch1, "ch2": latest_ch2}
+            seal_regional_captures(base_env, {model: run for model, run in fetched.items()
+                                             if model not in reused_models}, capture_attempt)
         if args.push_data_branch:
             push_data_branch_snapshot(args, base_env, log_dir, run_dir)
     finally:

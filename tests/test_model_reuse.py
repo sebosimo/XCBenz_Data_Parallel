@@ -136,6 +136,14 @@ class ModelReuseTests(unittest.TestCase):
         with mock.patch("importlib.metadata.distributions", return_value=[]):
             first = generation_identities(self.root, env, {})
             self.assertEqual(first, generation_identities(self.root, {**env, "HOSTNAME": "two"}, {}))
+            capture_env = {
+                **env,
+                "XCBENZ_THERMAL_GRID_DIR": "/assets/grid",
+                "XCBENZ_THERMAL_COLUMNS_DIR": "/state/columns",
+                "XCBENZ_THERMAL_MODELS": "ch2",
+                "XCBENZ_THERMAL_CAPTURE_ATTEMPT": "a" * 32,
+            }
+            self.assertEqual(first, generation_identities(self.root, capture_env, {}))
             self.assertNotEqual(first, generation_identities(self.root, {**env, "WIND_MAP_GRID_STRIDE": "3"}, {}))
             for path in (self.root / "fetch_data.py", self.root / "locations.json", static / "grid.grib2"):
                 previous = path.read_bytes()

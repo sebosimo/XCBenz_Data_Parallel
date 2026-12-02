@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
+from threading import Event
 from unittest import mock
 
 import numpy as np
@@ -59,7 +60,7 @@ def _height_field():
 
 
 class FetchExecutionTests(unittest.TestCase):
-    def _run_synthetic_profile(self, module, policy, workspace):
+    def _run_synthetic_profile(self, module, policy, workspace, *, snow_gate=None, batch=False):
         events = []
         fields = _profile_fields()
         locations = {
@@ -81,6 +82,13 @@ class FetchExecutionTests(unittest.TestCase):
 
         def fetch_variables(_collection, variables, *_args):
             events.append(("fetch", tuple(variables)))
+            if tuple(variables) == ("H_SNOW",):
+                started, release = snow_gate
+                started.set()
+                release.wait(timeout=5)
+                return {}
+            if snow_gate is not None:
+                self.assertTrue(snow_gate[0].wait(timeout=2))
             return {variable: f"/synthetic/{variable}.grib2" for variable in variables}
 
         def decode(downloaded, **_kwargs):
@@ -104,7 +112,7 @@ class FetchExecutionTests(unittest.TestCase):
             profile_chunk_id="H000_H000",
             pinned_run=None,
             require_full_horizon_run=False,
-            horizon_fetch_batch=False,
+            horizon_fetch_batch=batch,
             prefetch_next_horizon=False,
             release_profile_only_fields=False,
             download_workers=1,
@@ -123,6 +131,8 @@ class FetchExecutionTests(unittest.TestCase):
                 sunrain=str(workspace / "sunrain"),
                 cloud=str(workspace / "cloud"),
             ),
+            regional_grid=workspace / "grid.npz" if snow_gate is not None else None,
+            regional_columns=workspace / "columns" if snow_gate is not None else None,
         )
         runtime = FetchRuntime(
             policy=policy,
@@ -160,6 +170,10 @@ class FetchExecutionTests(unittest.TestCase):
         ]
         with ExitStack() as stack:
             stack.enter_context(mock.patch.object(execution, "_decode_fields", side_effect=decode))
+            if snow_gate is not None:
+                capture = mock.MagicMock()
+                capture.append.side_effect = ValueError("synthetic capture failure")
+                stack.enter_context(mock.patch("forecast_fetch.regional_columns.RegionalColumns", return_value=capture))
             for patcher in cleanup_patches:
                 stack.enter_context(patcher)
             execute_fetch(runtime, startup)
@@ -173,6 +187,35 @@ class FetchExecutionTests(unittest.TestCase):
             / "Zurich"
         )
         return events, output
+
+    def test_slow_optional_snow_and_capture_failure_leave_ordinary_profiles_identical(self):
+        previous_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for batch in (False, True):
+                for enabled in (False, True):
+                    with self.subTest(batch=batch, enabled=enabled):
+                        work = root / f"{batch}-{enabled}"
+                        work.mkdir()
+                        gate = (Event(), Event()) if enabled else None
+                        try:
+                            os.chdir(work)
+                            events, output = self._run_synthetic_profile(
+                                fetch_data_ch2, CH2_POLICY, work, snow_gate=gate, batch=batch,
+                            )
+                            files = {path.name: path.read_bytes() for path in output.iterdir()}
+                            if enabled:
+                                self.assertEqual(files, baseline)
+                                self.assertEqual(events.count(("fetch", ("H_SNOW",))), 1)
+                                self.assertTrue(all("H_SNOW" not in variables for kind, variables in
+                                                    (entry for entry in events if isinstance(entry, tuple))
+                                                    if kind == "fetch" and variables != ("H_SNOW",)))
+                            else:
+                                baseline = files
+                        finally:
+                            if gate is not None:
+                                gate[1].set()
+                            os.chdir(previous_cwd)
 
     def test_both_wrappers_follow_the_same_ordered_engine_trace_and_emit_exact_profile_bytes(self):
         expected_values = build_bundle_step_values(
@@ -496,6 +539,241 @@ class FetchExecutionTests(unittest.TestCase):
                 ("cleanup", "cloud"),
             ],
         )
+
+    def test_streaming_profile_only_fields_emits_byte_identical_profiles_and_releases_hhl(self):
+        previous_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory(dir=os.getenv("TEST_TMPDIR", "/tmp")) as temporary:
+            root = Path(temporary)
+            results = {}
+            decode_batches = {}
+            snow_horizons = {}
+            for release_flag in (False, True):
+                work = root / f"release-{release_flag}"
+                work.mkdir()
+                os.chdir(work)
+                try:
+                    locations = {
+                        "Zurich": {"display_name": "Zurich", "type": "city", "lat": 47.0, "lon": 8.0}
+                    }
+                    Path("locations.json").write_text(json.dumps(locations), encoding="utf-8")
+                    fields = _profile_fields()
+                    batches = []
+                    fetched_snow = []
+
+                    def fetch_variables(_collection, variables, _ref, iso_h, *_args):
+                        if tuple(variables) == ("H_SNOW",):
+                            fetched_snow.append(iso_h)
+                            return {}
+                        return {variable: f"/synthetic/{variable}.grib2" for variable in variables}
+
+                    def decode(downloaded, **kwargs):
+                        if kwargs.get("owner") == "primary":
+                            batches.append(tuple(downloaded))
+                        return ({variable: fields[variable] for variable in downloaded}, bool(downloaded))
+
+                    startup = FetchStartupConfig(
+                        model="ch1",
+                        force_refresh=False,
+                        profile_mode="direct-chunk",
+                        horizon_start=0,
+                        horizon_end=1,
+                        profile_chunk_id="H000_H001",
+                        pinned_run=REFERENCE_TIME,
+                        require_full_horizon_run=False,
+                        horizon_fetch_batch=False,
+                        prefetch_next_horizon=False,
+                        release_profile_only_fields=release_flag,
+                        download_workers=1,
+                        fetch_tmp_dir=None,
+                        products=ProductSelection(wind=False, sunshine=False, rain=False, sunrain=False, cloud=False),
+                        output_roots=OutputRoots(
+                            wind=str(work / "wind"), sunshine=str(work / "sunshine"),
+                            rain=str(work / "rain"), sunrain=str(work / "sunrain"), cloud=str(work / "cloud"),
+                        ),
+                        regional_grid=work / "grid.npz",
+                        regional_columns=work / "columns",
+                    )
+                    runtime = FetchRuntime(
+                        policy=CH1_POLICY,
+                        output_directories=("web_profile_chunks",),
+                        log=lambda *_args: None,
+                        load_wind_map_config=lambda **_kwargs: None,
+                        download_static_files=lambda: None,
+                        get_latest_available_runs=lambda **_kwargs: [REFERENCE_TIME],
+                        has_profile_horizon=lambda *_args: True,
+                        load_static_hhl=_height_field,
+                        load_static_grid=lambda: None,
+                        fetch_variable_files=fetch_variables,
+                        seed_previous_radiation=lambda *_args: {v: None for v in CH1_POLICY.sunshine_variables},
+                        seed_previous_rain=lambda *_args: {"TOT_PREC": None},
+                        location_indices=fetch_data._location_indices,
+                        append_profile_chunk=fetch_data.append_profile_chunk,
+                        finalize_profile_chunk=fetch_data.finalize_profile_chunk,
+                    )
+                    capture = mock.MagicMock()
+                    capture.needs_snow.side_effect = lambda h: h == 1
+                    seen_regional = {}
+                    seen_hhl_horizons = []
+
+                    def record_regional(h, flds, rad):
+                        if "HHL" in flds:
+                            seen_hhl_horizons.append(h)
+                        seen_regional.setdefault(h, set()).update(
+                            k for k in flds if k in ("T", "P", "QV", "U", "V")
+                        )
+
+                    capture.append.side_effect = record_regional
+                    with ExitStack() as stack:
+                        stack.enter_context(mock.patch.object(execution, "_decode_fields", side_effect=decode))
+                        stack.enter_context(
+                            mock.patch("forecast_fetch.regional_columns.RegionalColumns", return_value=capture)
+                        )
+                        for name in (
+                            "cleanup_old_wind_runs", "cleanup_old_sunshine_runs",
+                            "cleanup_old_rain_runs", "cleanup_old_sunrain_runs", "cleanup_old_cloud_runs",
+                        ):
+                            stack.enter_context(mock.patch.object(execution, name))
+                        execute_fetch(runtime, startup)
+
+                    tag = REFERENCE_TIME.strftime("%Y%m%d_%H%M")
+                    out_dir = Path("web_profile_chunks") / "icon-ch1" / tag / "H000_H001" / "Zurich"
+                    results[release_flag] = {p.name: p.read_bytes() for p in out_dir.iterdir()}
+                    decode_batches[release_flag] = batches
+                    snow_horizons[release_flag] = fetched_snow
+                    self.assertEqual(seen_regional, {0: {"T", "P", "QV", "U", "V"}, 1: {"T", "P", "QV", "U", "V"}})
+                    self.assertEqual(seen_hhl_horizons, [0] if release_flag else [0, 1])
+                finally:
+                    os.chdir(previous_cwd)
+
+            self.assertEqual(results[True], results[False])
+            self.assertEqual(snow_horizons[True], ["P0DT1H"])
+            # When streaming is enabled, T, P, QV are decoded one at a time before U, V:
+            self.assertEqual(
+                decode_batches[True],
+                [("T",), ("P",), ("QV",), ("U", "V"), ("T",), ("P",), ("QV",), ("U", "V")],
+            )
+
+    def test_optional_snow_is_awaited_before_finalize_and_missing_sidecar_leaves_ordinary_intact(self):
+        previous_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory(dir=os.getenv("TEST_TMPDIR", "/tmp")) as temporary:
+            root = Path(temporary)
+            locations = {"Zurich": {"display_name": "Zurich", "type": "city", "lat": 47.0, "lon": 8.0}}
+            fields = _profile_fields()
+            snow_arr = xr.DataArray(np.array([0.05, 0.1], dtype=np.float32), dims=("cell",))
+
+            # 1. Final-horizon snow fetch slightly slower than main loop is awaited before finalize():
+            work1 = root / "snow-await"
+            work1.mkdir()
+            os.chdir(work1)
+            try:
+                Path("locations.json").write_text(json.dumps(locations), encoding="utf-8")
+                order = []
+
+                def fetch_vars(_col, variables, *_args):
+                    if tuple(variables) == ("H_SNOW",):
+                        import time
+                        time.sleep(0.05)
+                        return {"H_SNOW": "/synthetic/H_SNOW.grib2"}
+                    return {v: f"/synthetic/{v}.grib2" for v in variables}
+
+                def decode(downloaded, **_kwargs):
+                    out = {v: (snow_arr if v == "H_SNOW" else fields[v]) for v in downloaded}
+                    return out, bool(out)
+
+                capture = mock.MagicMock()
+                capture.needs_snow.return_value = True
+                capture.append_snow.side_effect = lambda h, _s: order.append(("snow", h))
+                capture.finalize.side_effect = lambda: order.append(("finalize",))
+                startup = FetchStartupConfig(
+                    model="ch1", force_refresh=False, profile_mode="direct-chunk",
+                    horizon_start=0, horizon_end=0, profile_chunk_id="H000_H000",
+                    pinned_run=REFERENCE_TIME, require_full_horizon_run=False,
+                    horizon_fetch_batch=False, prefetch_next_horizon=False,
+                    release_profile_only_fields=True, download_workers=1, fetch_tmp_dir=None,
+                    products=ProductSelection(wind=False, sunshine=False, rain=False, sunrain=False, cloud=False),
+                    output_roots=OutputRoots(
+                        wind=str(work1 / "wind"), sunshine=str(work1 / "sunshine"),
+                        rain=str(work1 / "rain"), sunrain=str(work1 / "sunrain"), cloud=str(work1 / "cloud"),
+                    ),
+                    regional_grid=work1 / "grid.npz", regional_columns=work1 / "columns",
+                )
+                runtime = FetchRuntime(
+                    policy=CH1_POLICY, output_directories=("web_profile_chunks",),
+                    log=lambda *_args: None, load_wind_map_config=lambda **_kwargs: None,
+                    download_static_files=lambda: None, get_latest_available_runs=lambda **_kwargs: [REFERENCE_TIME],
+                    has_profile_horizon=lambda *_args: True, load_static_hhl=_height_field,
+                    load_static_grid=lambda: None, fetch_variable_files=fetch_vars,
+                    seed_previous_radiation=lambda *_args: {v: None for v in CH1_POLICY.sunshine_variables},
+                    seed_previous_rain=lambda *_args: {"TOT_PREC": None},
+                    location_indices=fetch_data._location_indices,
+                    append_profile_chunk=fetch_data.append_profile_chunk,
+                    finalize_profile_chunk=fetch_data.finalize_profile_chunk,
+                )
+                with ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(execution, "_decode_fields", side_effect=decode))
+                    stack.enter_context(mock.patch("forecast_fetch.regional_columns.RegionalColumns", return_value=capture))
+                    for name in (
+                        "cleanup_old_wind_runs", "cleanup_old_sunshine_runs",
+                        "cleanup_old_rain_runs", "cleanup_old_sunrain_runs", "cleanup_old_cloud_runs",
+                    ):
+                        stack.enter_context(mock.patch.object(execution, name))
+                    execute_fetch(runtime, startup)
+                self.assertEqual(order, [("snow", 0), ("finalize",)])
+                tag = REFERENCE_TIME.strftime("%Y%m%d_%H%M")
+                expected_profiles = (Path("web_profile_chunks") / "icon-ch1" / tag / "H000_H000" / "Zurich" / "profiles.bin").read_bytes()
+            finally:
+                os.chdir(previous_cwd)
+
+            # 2. Missing .projection sidecar disables capture with a warning, ordinary output unchanged:
+            work2 = root / "missing-sidecar"
+            work2.mkdir()
+            os.chdir(work2)
+            try:
+                Path("locations.json").write_text(json.dumps(locations), encoding="utf-8")
+                warnings = []
+                startup2 = FetchStartupConfig(
+                    model="ch1", force_refresh=False, profile_mode="direct-chunk",
+                    horizon_start=0, horizon_end=0, profile_chunk_id="H000_H000",
+                    pinned_run=REFERENCE_TIME, require_full_horizon_run=False,
+                    horizon_fetch_batch=False, prefetch_next_horizon=False,
+                    release_profile_only_fields=True, download_workers=1, fetch_tmp_dir=None,
+                    products=ProductSelection(wind=False, sunshine=False, rain=False, sunrain=False, cloud=False),
+                    output_roots=OutputRoots(
+                        wind=str(work2 / "wind"), sunshine=str(work2 / "sunshine"),
+                        rain=str(work2 / "rain"), sunrain=str(work2 / "sunrain"), cloud=str(work2 / "cloud"),
+                    ),
+                    regional_grid=work2 / "missing.npz", regional_columns=work2 / "columns",
+                )
+                runtime2 = FetchRuntime(
+                    policy=CH1_POLICY, output_directories=("web_profile_chunks",),
+                    log=lambda msg, lvl="INFO": warnings.append((lvl, msg)),
+                    load_wind_map_config=lambda **_kwargs: None,
+                    download_static_files=lambda: None, get_latest_available_runs=lambda **_kwargs: [REFERENCE_TIME],
+                    has_profile_horizon=lambda *_args: True, load_static_hhl=_height_field,
+                    load_static_grid=lambda: {
+                        "lat": xr.DataArray(np.array([47.0, 48.0], dtype=np.float32)),
+                        "lon": xr.DataArray(np.array([8.0, 9.0], dtype=np.float32)),
+                    },
+                    fetch_variable_files=lambda _c, variables, *_a: {v: f"/synthetic/{v}.grib2" for v in variables},
+                    seed_previous_radiation=lambda *_args: {v: None for v in CH1_POLICY.sunshine_variables},
+                    seed_previous_rain=lambda *_args: {"TOT_PREC": None},
+                    location_indices=fetch_data._location_indices,
+                    append_profile_chunk=fetch_data.append_profile_chunk,
+                    finalize_profile_chunk=fetch_data.finalize_profile_chunk,
+                )
+                with ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(execution, "_decode_fields", side_effect=lambda d, **_k: ({v: fields[v] for v in d}, bool(d))))
+                    for name in (
+                        "cleanup_old_wind_runs", "cleanup_old_sunshine_runs",
+                        "cleanup_old_rain_runs", "cleanup_old_sunrain_runs", "cleanup_old_cloud_runs",
+                    ):
+                        stack.enter_context(mock.patch.object(execution, name))
+                    execute_fetch(runtime2, startup2)
+                self.assertTrue(any("Regional column capture could not start" in msg for lvl, msg in warnings if lvl == "WARNING"))
+                actual_profiles = (Path("web_profile_chunks") / "icon-ch1" / tag / "H000_H000" / "Zurich" / "profiles.bin").read_bytes()
+                self.assertEqual(actual_profiles, expected_profiles)
+            finally:
+                os.chdir(previous_cwd)
 
 
 if __name__ == "__main__":

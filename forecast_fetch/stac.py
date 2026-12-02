@@ -28,6 +28,7 @@ def download_file(
     log: Callable[..., None],
     max_retries: int | None = None,
     deadline_seconds: int | None = None,
+    request_timeout_seconds: int | None = None,
 ) -> bool:
     """Download with the model's explicit retry, deadline, and partial-file policy."""
 
@@ -48,7 +49,7 @@ def download_file(
             with requests.get(
                 url,
                 stream=True,
-                timeout=policy.request_timeout_seconds,
+                timeout=request_timeout_seconds or policy.request_timeout_seconds,
             ) as response:
                 response.raise_for_status()
                 with open(target_path, "wb") as target:

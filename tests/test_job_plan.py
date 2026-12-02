@@ -120,6 +120,21 @@ class JobPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected YYYYMMDD_HHMM"):
             build_job_plan("latest", "20260716_1200")
 
+    def test_ch1_chunk_size_23_balances_both_33h_and_45h_without_changing_ch2(self):
+        regular = build_job_plan("20261201_0600", "20261201_0600", ch1_chunk_size=23, ch2_chunk_size=15)
+        extended = build_job_plan("20261201_0300", "20261201_0000", ch1_chunk_size=23, ch2_chunk_size=15)
+
+        self.assertEqual(
+            [chunk.id for chunk in regular.ch1.coding_server.map_chunks],
+            ["H000_H016", "H017_H033"],
+        )
+        self.assertEqual(
+            [chunk.id for chunk in extended.ch1.coding_server.map_chunks],
+            ["H000_H022", "H023_H045"],
+        )
+        self.assertEqual(len(regular.ch2.coding_server.map_chunks), 8)
+        self.assertEqual(len(extended.ch2.coding_server.map_chunks), 8)
+
 
 if __name__ == "__main__":
     unittest.main()

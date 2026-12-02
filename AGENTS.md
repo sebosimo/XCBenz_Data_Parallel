@@ -38,6 +38,9 @@ Rules of thumb:
 - Do not manually force-push `main` or `data-web`.
 - Preserve the shared remote publish lock, downgrade guard, atomic swap, and
   remote validation on every production publication path.
+- Commit and push changes to `main` before building or deploying any production
+  forecast or thermal-publisher image, and include the short Git SHA in the
+  Docker image tag.
 
 ## Tests
 

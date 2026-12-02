@@ -40,6 +40,10 @@ class FetchStartupConfig:
     fetch_tmp_dir: Path | None
     products: ProductSelection
     output_roots: OutputRoots
+    regional_grid: Path | None = None
+    regional_columns: Path | None = None
+    regional_attempt: str | None = None
+    regional_skip_dark_hours: bool = True
 
 
 _TRUE = {"1", "true", "yes", "on"}
@@ -157,6 +161,11 @@ def parse_startup_config(
         sunrain=_nonempty(env, f"{prefix}_SUNRAIN_MAP_OUT_ROOT", default_output_roots.sunrain),
         cloud=_nonempty(env, f"{prefix}_CLOUD_MAP_OUT_ROOT", default_output_roots.cloud),
     )
+    capture_root = str(env.get("XCBENZ_THERMAL_COLUMNS_DIR", "")).strip()
+    grid_root = str(env.get("XCBENZ_THERMAL_GRID_DIR", "")).strip()
+    capture_models = str(env.get("XCBENZ_THERMAL_MODELS", "ch2")).split(",")
+    capture = bool(capture_root and grid_root and profile_mode == "direct-chunk"
+                   and model in {m.strip() for m in capture_models})
     return FetchStartupConfig(
         model=model,
         force_refresh=_bool(env, "FORCE_REFRESH", False),
@@ -177,4 +186,8 @@ def parse_startup_config(
         fetch_tmp_dir=Path(tmp_raw) if tmp_raw else None,
         products=products,
         output_roots=roots,
+        regional_grid=Path(grid_root) / f"{model}.npz" if capture else None,
+        regional_columns=Path(capture_root) if capture else None,
+        regional_attempt=env.get("XCBENZ_THERMAL_CAPTURE_ATTEMPT") if capture else None,
+        regional_skip_dark_hours=_bool(env, "XCBENZ_THERMAL_SKIP_DARK_HOURS", True),
     )

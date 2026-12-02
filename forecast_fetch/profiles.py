@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -47,11 +48,30 @@ def location_indices(sample: Any, locations: dict[str, dict[str, Any]]) -> dict[
     }
 
 
+@dataclass(frozen=True)
+class PreselectedPointProfiles:
+    """Compact (nlocations, nlevels) point profiles extracted before releasing a 3D field."""
+
+    names: tuple[str, ...]
+    values: np.ndarray
+
+
+def extract_point_profiles(
+    data: Any,
+    indices: dict[str, int],
+) -> PreselectedPointProfiles:
+    latitude_name, _longitude_name = _field_lat_lon_names(data)
+    names, values = _point_profiles(data, latitude_name, indices)
+    return PreselectedPointProfiles(tuple(names), values)
+
+
 def _point_profiles(
     data: Any,
     latitude_name: str,
     indices: dict[str, int],
 ) -> tuple[list[str], np.ndarray]:
+    if isinstance(data, PreselectedPointProfiles):
+        return list(data.names), data.values
     names = list(indices)
     if not names:
         return names, np.empty((0, 0), dtype=np.float32)
@@ -98,8 +118,13 @@ def append_profile_chunk(
 ) -> bool:
     sample = _sample_field(fields)
     if sample is None:
-        return False
-    latitude_name, _longitude_name = _field_lat_lon_names(sample)
+        if cached_location_indices is None or not any(
+            isinstance(value, PreselectedPointProfiles) for value in fields.values()
+        ):
+            return False
+        latitude_name = "latitude"
+    else:
+        latitude_name, _longitude_name = _field_lat_lon_names(sample)
     indices = (
         cached_location_indices
         if cached_location_indices is not None

@@ -474,7 +474,8 @@ class WindMapAccumulator:
                 "WARNING",
             )
             return False
-        missing = [name for name in ("U", "V", "HHL") if name not in fields or fields[name] is None]
+        required = ("U", "V") if self.prepared else ("U", "V", "HHL")
+        missing = [name for name in required if name not in fields or fields[name] is None]
         if missing:
             self.log(f"Wind maps {self.model}: missing fields for H+{horizon:03d}: {missing}", "WARNING")
             return False

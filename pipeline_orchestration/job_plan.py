@@ -92,7 +92,18 @@ def expected_horizon_count(model: str, run_tag: str) -> int:
 
 def ch1_map_ranges(run_tag: str, chunk_size: int) -> tuple[tuple[int, int], ...]:
     end = CH1_POLICY.maximum_horizon(parse_run_tag(run_tag))
-    return horizon_chunks(end, chunk_size) if chunk_size > 0 else ch1_profile_ranges(run_tag)
+    if chunk_size <= 0:
+        return ch1_profile_ranges(run_tag)
+    total = end + 1
+    count = (total + chunk_size - 1) // chunk_size
+    base, extra = divmod(total, count)
+    ranges: list[tuple[int, int]] = []
+    start = 0
+    for index in range(count):
+        width = base + (1 if index < extra else 0)
+        ranges.append((start, start + width - 1))
+        start += width
+    return tuple(ranges)
 
 
 def ch2_ranges(chunk_size: int) -> tuple[tuple[int, int], ...]:

@@ -1,0 +1,14 @@
+Options -Indexes
+
+<IfModule mod_setenvif.c>
+  SetEnvIf Request_URI "^/thermal/v1/index\.json(?:\.br)?$" xcbenz_thermal_index=1
+  SetEnvIf Request_URI "^/thermal/v1/(?:days|icon-ch[12])/" xcbenz_thermal_immutable=1
+  SetEnvIf Request_URI "^/thermal/v1/regions-index\.[0-9a-f]{16}\.json(?:\.br)?$" xcbenz_thermal_immutable=1
+</IfModule>
+
+<IfModule mod_headers.c>
+  <FilesMatch "\.json(?:\.br)?$">
+    Header set Cache-Control "public, max-age=31536000, immutable" env=xcbenz_thermal_immutable
+    Header set Cache-Control "no-cache, must-revalidate" env=xcbenz_thermal_index
+  </FilesMatch>
+</IfModule>
