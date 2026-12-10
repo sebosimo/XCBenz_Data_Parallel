@@ -152,7 +152,10 @@ def validate_map_encodings() -> tuple[int, int, int, int, int]:
 
     for metadata_path in wind_metadata:
         encoding = load_json(metadata_path).get("encoding") or {}
-        if encoding.get("dtype") != "int8" or encoding.get("format") != "int8-interleaved-u-v":
+        if encoding.get("dtype") != "int8" or encoding.get("format") not in {
+            "int8-interleaved-u-v",
+            "int8-planar-delta-u-v",
+        }:
             raise ValueError(f"{metadata_path} has unexpected wind encoding: {encoding}")
         if encoding.get("missing_value") != -128:
             raise ValueError(f"{metadata_path} has unexpected wind missing value")

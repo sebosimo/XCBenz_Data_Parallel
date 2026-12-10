@@ -10,8 +10,11 @@ from wind_maps import (
     _interpolate_vertical,
     _single_level_values,
     WindMapAccumulator,
+    decode_planar_delta_int8_uv,
+    encode_planar_delta_int8_uv,
     is_wind_maps_enabled,
     load_config,
+    wind_web_binary_format,
 )
 
 
@@ -147,6 +150,31 @@ class WindMapTests(unittest.TestCase):
         values = _single_level_values(data, "values")
 
         np.testing.assert_allclose(values, [1.0, 2.0, 3.0])
+
+    def test_planar_delta_int8_uv_roundtrip_is_lossless_across_extremes(self):
+        rng = np.random.default_rng(42)
+        u_raw = rng.integers(-128, 128, size=(11, 17), dtype=np.int8)
+        v_raw = rng.integers(-128, 128, size=(11, 17), dtype=np.int8)
+        u_raw[0, 0], u_raw[0, 1], u_raw[1, 0], u_raw[1, 1] = -128, 127, 127, -128
+        v_raw[0, 0], v_raw[0, 1], v_raw[1, 0], v_raw[1, 1] = 127, -128, -128, 127
+
+        encoded = encode_planar_delta_int8_uv(u_raw, v_raw)
+        self.assertEqual(len(encoded), u_raw.size * 2)
+
+        decoded = decode_planar_delta_int8_uv(encoded, width=17, height=11)
+        expected = np.empty(u_raw.size * 2, dtype=np.int8)
+        expected[0::2] = u_raw.ravel()
+        expected[1::2] = v_raw.ravel()
+        np.testing.assert_array_equal(decoded, expected)
+
+    def test_wind_web_binary_format_defaults_to_planar_delta_and_allows_rollback(self):
+        self.assertEqual(wind_web_binary_format(env={}), "int8-planar-delta-u-v")
+        self.assertEqual(
+            wind_web_binary_format(env={"WIND_MAP_BINARY_FORMAT": "int8-interleaved-u-v"}),
+            "int8-interleaved-u-v",
+        )
+        with self.assertRaises(ValueError):
+            wind_web_binary_format(env={"WIND_MAP_BINARY_FORMAT": "unknown"})
 
 
 if __name__ == "__main__":

@@ -19,6 +19,64 @@ WIND_FILL_VALUE = np.int16(-32768)
 WIND_WEB_DEFAULT_GRID_STRIDE = 2
 WIND_WEB_SCALE_FACTOR = 0.25
 WIND_WEB_FILL_VALUE = np.int8(-128)
+WIND_INTERLEAVED_FORMAT = "int8-interleaved-u-v"
+WIND_PLANAR_DELTA_FORMAT = "int8-planar-delta-u-v"
+SUPPORTED_WIND_WEB_FORMATS = frozenset({WIND_INTERLEAVED_FORMAT, WIND_PLANAR_DELTA_FORMAT})
+
+
+def wind_web_binary_format(env=None) -> str:
+    source = os.environ if env is None else env
+    raw = str(source.get("WIND_MAP_BINARY_FORMAT", WIND_PLANAR_DELTA_FORMAT)).strip()
+    if raw not in SUPPORTED_WIND_WEB_FORMATS:
+        raise ValueError(f"Unsupported WIND_MAP_BINARY_FORMAT: {raw!r}")
+    return raw
+
+
+def encode_planar_delta_int8_uv(u_raw: np.ndarray, v_raw: np.ndarray) -> bytes:
+    """Losslessly encode 2D int8 U/V wind grids as planar 2D average-predictor residuals."""
+    u_arr = np.asarray(u_raw, dtype=np.int8)
+    v_arr = np.asarray(v_raw, dtype=np.int8)
+    if u_arr.ndim != 2 or v_arr.shape != u_arr.shape:
+        raise ValueError(f"Wind U/V planes must be 2D with matching shapes: {u_arr.shape} vs {v_arr.shape}")
+    height, width = u_arr.shape
+    planes = []
+    for arr in (u_arr, v_arr):
+        signed = arr.astype(np.int16)
+        pred = np.zeros_like(signed)
+        if width > 1:
+            pred[0, 1:] = signed[0, :-1]
+        if height > 1:
+            pred[1:, 0] = signed[:-1, 0]
+        if height > 1 and width > 1:
+            pred[1:, 1:] = (signed[1:, :-1] + signed[:-1, 1:]) >> 1
+        planes.append(((signed - pred) & 0xFF).astype(np.uint8))
+    return planes[0].tobytes() + planes[1].tobytes()
+
+
+def decode_planar_delta_int8_uv(payload: bytes, width: int, height: int) -> np.ndarray:
+    """Decode planar 2D average-predictor int8 U/V wind bytes back to interleaved int8."""
+    cell_count = width * height
+    if len(payload) != cell_count * 2:
+        raise ValueError(f"Expected {cell_count * 2} wind bytes for {width}x{height}, got {len(payload)}")
+    raw = np.frombuffer(payload, dtype=np.uint8)
+    interleaved = np.empty(cell_count * 2, dtype=np.int8)
+    for ch in range(2):
+        plane_in = raw[ch * cell_count : (ch + 1) * cell_count].reshape((height, width))
+        plane_out = np.empty((height, width), dtype=np.int16)
+        for y in range(height):
+            for x in range(width):
+                if x > 0 and y > 0:
+                    pred = (int(plane_out[y, x - 1]) + int(plane_out[y - 1, x])) >> 1
+                elif x > 0:
+                    pred = int(plane_out[y, x - 1])
+                elif y > 0:
+                    pred = int(plane_out[y - 1, x])
+                else:
+                    pred = 0
+                val = (pred + int(plane_in[y, x])) & 0xFF
+                plane_out[y, x] = val - 256 if val >= 128 else val
+        interleaved[ch::2] = plane_out.ravel().astype(np.int8)
+    return interleaved
 WIND_WEB_STYLE = {
     "source": "XCBenz wind-map style v1",
     "map_bbox": [0.8, 42.4, 16.4, 50.0],
@@ -614,14 +672,19 @@ class WindMapAccumulator:
 
         u_raw = self._encode_web_component(u_values)
         v_raw = self._encode_web_component(v_values)
-        interleaved = np.empty(u_raw.size * 2, dtype=u_raw.dtype)
-        interleaved[0::2] = u_raw.ravel()
-        interleaved[1::2] = v_raw.ravel()
+        binary_format = wind_web_binary_format()
+        if binary_format == WIND_PLANAR_DELTA_FORMAT:
+            payload_bytes = encode_planar_delta_int8_uv(u_raw, v_raw)
+        else:
+            interleaved = np.empty(u_raw.size * 2, dtype=u_raw.dtype)
+            interleaved[0::2] = u_raw.ravel()
+            interleaved[1::2] = v_raw.ravel()
+            payload_bytes = interleaved.tobytes()
 
         step_path = os.path.join(steps_dir, f"{step_label}.bin")
         tmp_path = step_path + ".tmp"
         with open(tmp_path, "wb") as f:
-            f.write(interleaved.tobytes())
+            f.write(payload_bytes)
         os.replace(tmp_path, step_path)
 
         step = {
@@ -661,7 +724,7 @@ class WindMapAccumulator:
                 "lat": self._wind_axis_payload(lat[:, 0]),
             },
             "encoding": {
-                "format": "int8-interleaved-u-v",
+                "format": wind_web_binary_format(),
                 "dtype": "int8",
                 "components": ["u", "v"],
                 "units": "m s-1",

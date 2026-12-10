@@ -267,6 +267,7 @@ class VariantSource:
     channels: tuple[ChannelSpec, ...]
     source_metadata: tuple[str, ...]
     steps: tuple[StepSource, ...]
+    source_formats: tuple[str, ...] = ()
 
     @property
     def key(self) -> str:
@@ -656,7 +657,12 @@ def _validate_source_metadata(path: Path, grid: GridSpec, channel: ChannelSpec) 
     if abs(_axis_integer(source_grid, "lat", "step", grid.coordinate_scale) - grid.lat_step) > 1:
         raise ValueError(f"{path} has an unexpected latitude step")
     encoding = metadata.get("encoding") or {}
-    if encoding.get("format") != channel.format:
+    allowed_formats = (
+        {"int8-interleaved-u-v", "int8-planar-delta-u-v"}
+        if channel.name == "wind_uv"
+        else {channel.format}
+    )
+    if encoding.get("format") not in allowed_formats:
         raise ValueError(f"{path} has unexpected encoding {encoding.get('format')!r}")
     missing_key = "missing_code" if channel.is_cloud else "missing_value"
     if int(encoding.get(missing_key, 10_000)) != channel.missing:
@@ -772,6 +778,7 @@ def _individual_variant(
     metadata = _validate_source_metadata(metadata_path, grid, channel)
     parts = metadata_path.relative_to(web_root).parts
     model, run = parts[1], parts[2]
+    encoding_format = str((metadata.get("encoding") or {}).get("format") or channel.format)
     return VariantSource(
         model=model,
         run=run,
@@ -781,6 +788,7 @@ def _individual_variant(
         channels=(channel,),
         source_metadata=(_relative_web_url(web_root, metadata_path),),
         steps=_step_sources(web_root, metadata, channel, grid),
+        source_formats=(encoding_format,),
     )
 
 
@@ -877,7 +885,12 @@ def discover_variants(
     return discovered
 
 
-def _load_decoded(path: Path, grid: GridSpec, channel: ChannelSpec) -> tuple[bytes, bytes]:
+def _load_decoded(
+    path: Path,
+    grid: GridSpec,
+    channel: ChannelSpec,
+    source_format: str | None = None,
+) -> tuple[bytes, bytes]:
     raw = path.read_bytes()
     if channel.is_cloud:
         decoded = unpack_cloud_codes(raw, grid.width * grid.height)
@@ -885,6 +898,11 @@ def _load_decoded(path: Path, grid: GridSpec, channel: ChannelSpec) -> tuple[byt
         invalid_values = decoded_values[(decoded_values > 10) & (decoded_values != 15)]
         if invalid_values.size:
             raise ValueError(f"{path} uses reserved Cloud code {int(invalid_values[0])}")
+    elif channel.name == "wind_uv" and source_format == "int8-planar-delta-u-v":
+        from wind_maps import decode_planar_delta_int8_uv
+
+        decoded = decode_planar_delta_int8_uv(raw, grid.width, grid.height).tobytes()
+        raw = decoded
     else:
         decoded = raw
         if channel.name == "sunrain_code":
@@ -944,9 +962,14 @@ def _generate_run(
         for source in variants:
             metadata_steps: list[dict[str, Any]] = []
             for step in source.steps:
+                source_formats = source.source_formats or tuple(
+                    channel.format for channel in source.channels
+                )
                 loaded = [
-                    _load_decoded(path, source.grid, channel)
-                    for path, channel in zip(step.paths, source.channels)
+                    _load_decoded(path, source.grid, channel, source_format)
+                    for path, channel, source_format in zip(
+                        step.paths, source.channels, source_formats
+                    )
                 ]
                 crc_values = {
                     channel.name: f"{zlib.crc32(raw) & 0xFFFFFFFF:08x}"

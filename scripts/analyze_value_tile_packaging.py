@@ -67,6 +67,7 @@ CHANNEL_IDS = {
 
 ENCODING_IDS = {
     "int8-interleaved-u-v": (1, 2),
+    "int8-planar-delta-u-v": (1, 2),
     "uint8-semantic-sunrain-code": (2, 1),
     "uint8-interleaved-components": (3, 1),
     "packed-uint4-cloud-cover": (4, 1),
@@ -180,7 +181,7 @@ def load_dataset(root: Path, name: str) -> Dataset:
         cell_bytes = 1
     else:
         missing = int(encoding["missing_value"])
-        cell_bytes = 2 if encoding_format == "int8-interleaved-u-v" else 1
+        cell_bytes = 2 if encoding_format in {"int8-interleaved-u-v", "int8-planar-delta-u-v"} else 1
         expected = grid.width * grid.height * cell_bytes
         if len(raw) != expected:
             raise ValueError(f"{binary_name}: expected {expected} bytes, found {len(raw)}")
