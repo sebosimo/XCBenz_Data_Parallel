@@ -115,6 +115,9 @@ jobs:
         uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
+          # The pinned eccodes release has no Python 3.14 wheel with its bundled C
+          # library, and hosted runners now default to 3.14. Match the server (3.12).
+          python-version: "3.12"
 
       - name: Install Python dependencies
         run: |
@@ -186,6 +189,9 @@ jobs:
         uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
+          # The pinned eccodes release has no Python 3.14 wheel with its bundled C
+          # library, and hosted runners now default to 3.14. Match the server (3.12).
+          python-version: "3.12"
 
       - name: Install system dependencies
         run: |
@@ -244,6 +250,9 @@ jobs:
         uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
+          # The pinned eccodes release has no Python 3.14 wheel with its bundled C
+          # library, and hosted runners now default to 3.14. Match the server (3.12).
+          python-version: "3.12"
 
       - name: Install Python dependencies
         run: |
@@ -304,6 +313,9 @@ jobs:
         uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
+          # The pinned eccodes release has no Python 3.14 wheel with its bundled C
+          # library, and hosted runners now default to 3.14. Match the server (3.12).
+          python-version: "3.12"
 
       - name: Install Python dependencies
         run: |
@@ -365,6 +377,9 @@ jobs:
         uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
+          # The pinned eccodes release has no Python 3.14 wheel with its bundled C
+          # library, and hosted runners now default to 3.14. Match the server (3.12).
+          python-version: "3.12"
 
       - name: Install system dependencies
         run: |
