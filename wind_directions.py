@@ -80,6 +80,9 @@ class WindDirectionAccumulator(WindMapAccumulator):
     def _level_output_dir(self, level):
         return os.path.join(self.out_root, self.model, self.run_tag, "directions", level.name)
 
+    def _direct_binary_format(self):
+        return "int16-interleaved-u-v"
+
     def _encode_web_component(self, values):
         scaled = np.rint(np.asarray(values, dtype=np.float64) / SCALE)
         valid = np.isfinite(scaled)

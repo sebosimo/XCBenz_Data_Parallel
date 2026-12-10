@@ -167,11 +167,18 @@ class WindMapTests(unittest.TestCase):
         expected[1::2] = v_raw.ravel()
         np.testing.assert_array_equal(decoded, expected)
 
-    def test_wind_web_binary_format_defaults_to_planar_delta_and_allows_rollback(self):
-        self.assertEqual(wind_web_binary_format(env={}), "int8-planar-delta-u-v")
+    def test_planar_delta_int8_uv_rejects_non_int8_inputs(self):
+        with self.assertRaises(TypeError):
+            encode_planar_delta_int8_uv(
+                np.zeros((2, 2), dtype=np.int16),
+                np.zeros((2, 2), dtype=np.int16),
+            )
+
+    def test_wind_web_binary_format_defaults_safely_to_interleaved_and_allows_opt_in(self):
+        self.assertEqual(wind_web_binary_format(env={}), "int8-interleaved-u-v")
         self.assertEqual(
-            wind_web_binary_format(env={"WIND_MAP_BINARY_FORMAT": "int8-interleaved-u-v"}),
-            "int8-interleaved-u-v",
+            wind_web_binary_format(env={"WIND_MAP_BINARY_FORMAT": "int8-planar-delta-u-v"}),
+            "int8-planar-delta-u-v",
         )
         with self.assertRaises(ValueError):
             wind_web_binary_format(env={"WIND_MAP_BINARY_FORMAT": "unknown"})

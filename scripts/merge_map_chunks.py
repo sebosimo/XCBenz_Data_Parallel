@@ -95,6 +95,11 @@ def merge_split_binary_group(
         metadata = load_json(metadata_path)
         if base_metadata is None:
             base_metadata = dict(metadata)
+        elif metadata.get("encoding") != base_metadata.get("encoding"):
+            raise ValueError(
+                f"inconsistent {product_label} chunk encoding for {model}/{run_tag}/{product}: "
+                f"{metadata_path} has {metadata.get('encoding')!r}, expected {base_metadata.get('encoding')!r}"
+            )
         for step in metadata.get("steps") or []:
             horizon = int(step.get("horizon"))
             step_name = str(step.get("step") or f"H{horizon:03d}")

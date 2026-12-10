@@ -26,7 +26,7 @@ SUPPORTED_WIND_WEB_FORMATS = frozenset({WIND_INTERLEAVED_FORMAT, WIND_PLANAR_DEL
 
 def wind_web_binary_format(env=None) -> str:
     source = os.environ if env is None else env
-    raw = str(source.get("WIND_MAP_BINARY_FORMAT", WIND_PLANAR_DELTA_FORMAT)).strip()
+    raw = str(source.get("WIND_MAP_BINARY_FORMAT", WIND_INTERLEAVED_FORMAT)).strip()
     if raw not in SUPPORTED_WIND_WEB_FORMATS:
         raise ValueError(f"Unsupported WIND_MAP_BINARY_FORMAT: {raw!r}")
     return raw
@@ -34,8 +34,12 @@ def wind_web_binary_format(env=None) -> str:
 
 def encode_planar_delta_int8_uv(u_raw: np.ndarray, v_raw: np.ndarray) -> bytes:
     """Losslessly encode 2D int8 U/V wind grids as planar 2D average-predictor residuals."""
-    u_arr = np.asarray(u_raw, dtype=np.int8)
-    v_arr = np.asarray(v_raw, dtype=np.int8)
+    u_arr = np.asarray(u_raw)
+    v_arr = np.asarray(v_raw)
+    if u_arr.dtype != np.int8 or v_arr.dtype != np.int8:
+        raise TypeError(
+            f"encode_planar_delta_int8_uv requires int8 arrays, got {u_arr.dtype} and {v_arr.dtype}"
+        )
     if u_arr.ndim != 2 or v_arr.shape != u_arr.shape:
         raise ValueError(f"Wind U/V planes must be 2D with matching shapes: {u_arr.shape} vs {v_arr.shape}")
     height, width = u_arr.shape
@@ -61,20 +65,25 @@ def decode_planar_delta_int8_uv(payload: bytes, width: int, height: int) -> np.n
     raw = np.frombuffer(payload, dtype=np.uint8)
     interleaved = np.empty(cell_count * 2, dtype=np.int8)
     for ch in range(2):
-        plane_in = raw[ch * cell_count : (ch + 1) * cell_count].reshape((height, width))
+        plane_in = raw[ch * cell_count : (ch + 1) * cell_count].reshape((height, width)).astype(np.int16)
         plane_out = np.empty((height, width), dtype=np.int16)
-        for y in range(height):
-            for x in range(width):
-                if x > 0 and y > 0:
-                    pred = (int(plane_out[y, x - 1]) + int(plane_out[y - 1, x])) >> 1
-                elif x > 0:
-                    pred = int(plane_out[y, x - 1])
-                elif y > 0:
-                    pred = int(plane_out[y - 1, x])
-                else:
-                    pred = 0
-                val = (pred + int(plane_in[y, x])) & 0xFF
-                plane_out[y, x] = val - 256 if val >= 128 else val
+        # First row and first column only depend on left / up (simple prefix sums mod 256).
+        row0 = np.cumsum(plane_in[0, :], dtype=np.int32) & 0xFF
+        plane_out[0, :] = np.where(row0 >= 128, row0 - 256, row0)
+        if height > 1:
+            col0 = np.cumsum(plane_in[:, 0], dtype=np.int32) & 0xFF
+            plane_out[:, 0] = np.where(col0 >= 128, col0 - 256, col0)
+        # Interior cells (y >= 1, x >= 1) depend on (y, x-1) and (y-1, x), so each
+        # anti-diagonal d = y + x is completely independent and vectorizes cleanly.
+        if height > 1 and width > 1:
+            for d in range(2, height + width - 1):
+                y_start = max(1, d - (width - 1))
+                y_end = min(height - 1, d - 1)
+                ys = np.arange(y_start, y_end + 1)
+                xs = d - ys
+                pred = (plane_out[ys, xs - 1] + plane_out[ys - 1, xs]) >> 1
+                vals = (pred + plane_in[ys, xs]) & 0xFF
+                plane_out[ys, xs] = np.where(vals >= 128, vals - 256, vals)
         interleaved[ch::2] = plane_out.ravel().astype(np.int8)
     return interleaved
 WIND_WEB_STYLE = {
@@ -664,6 +673,9 @@ class WindMapAccumulator:
     def _level_output_dir(self, level):
         return os.path.join(self.out_root, self.model, self.run_tag, level.name)
 
+    def _direct_binary_format(self):
+        return wind_web_binary_format()
+
     def _write_direct_step(self, level, horizon, valid_time, u_values, v_values):
         step_label = self._step_label(horizon)
         output_dir = self._level_output_dir(level)
@@ -672,7 +684,7 @@ class WindMapAccumulator:
 
         u_raw = self._encode_web_component(u_values)
         v_raw = self._encode_web_component(v_values)
-        binary_format = wind_web_binary_format()
+        binary_format = self._direct_binary_format()
         if binary_format == WIND_PLANAR_DELTA_FORMAT:
             payload_bytes = encode_planar_delta_int8_uv(u_raw, v_raw)
         else:
@@ -724,7 +736,7 @@ class WindMapAccumulator:
                 "lat": self._wind_axis_payload(lat[:, 0]),
             },
             "encoding": {
-                "format": wind_web_binary_format(),
+                "format": self._direct_binary_format(),
                 "dtype": "int8",
                 "components": ["u", "v"],
                 "units": "m s-1",
