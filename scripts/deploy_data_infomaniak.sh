@@ -500,7 +500,7 @@ UPLOAD_RSYNC_ARGS=(
   --no-owner
   --no-group
   --delete
-  --skip-compress=br/gz/xvt/png/jpg/jpeg/webp
+  --skip-compress=br/gz/tgz/zip/z/rpm/deb/iso/bz2/tbz/xz/txz/zst/7z/xvt/png/jpg/jpeg/webp/gif/mp4/webm
 )
 if [[ "$DEPLOY_RSYNC_LINK_DEST" == "true" ]]; then
   # Relative to destination ($REMOTE_TMP/web_exports) -> $REMOTE_ROOT/web_exports.

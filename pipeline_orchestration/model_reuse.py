@@ -7,11 +7,13 @@ Receipts are written only after the ordinary combined-output validation passes.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.metadata
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -117,14 +119,28 @@ def _validate_model_run(model: str, run: str) -> None:
 
 
 def _hash_inventory_entry(path: Path, root: Path) -> tuple[str, list]:
-    before = path.stat()
-    digest = file_digest(path)
-    after = path.stat()
+    before = os.lstat(path)
+    if stat.S_ISLNK(before.st_mode):
+        raise ValueError("model reuse does not accept symlinks")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("model reuse does not accept symlinks") from exc
+        raise
+    digest = hashlib.sha256()
+    with os.fdopen(fd, "rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    after = os.lstat(path)
+    if stat.S_ISLNK(after.st_mode):
+        raise ValueError("model reuse does not accept symlinks")
     if any(getattr(before, key) != getattr(after, key) for key in (
         "st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns",
     )):
         raise ValueError("model output changed during verification")
-    return path.relative_to(root).as_posix(), [before.st_size, digest]
+    return path.relative_to(root).as_posix(), [before.st_size, digest.hexdigest()]
 
 
 def _inventory(root: Path, model: str, run: str) -> dict:
