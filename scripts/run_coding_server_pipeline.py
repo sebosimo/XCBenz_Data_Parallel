@@ -32,6 +32,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from pipeline_orchestration.job_plan import PlannedChunk, build_job_plan, expected_horizon_count  # noqa: E402
 from pipeline_orchestration.model_reuse import (  # noqa: E402
+    MODEL_FIELDS,
     ModelReuseStore,
     generation_identities,
     merge_reused_profiles,
@@ -1161,14 +1162,27 @@ def run_pipeline(args: argparse.Namespace) -> int:
             reused_models=reused_models,
         )
         if reuse_store is not None and identities is not None:
+            reverified_receipts: dict[str, dict] = {}
             for model, receipt in reused_models.items():
-                if reuse_store.load(model, receipt["run"], identities[model]) is None:
+                reverified = reuse_store.load(model, receipt["run"], identities[model])
+                if reverified is None:
                     raise RuntimeError(f"reused {model} output changed during generation")
+                reverified_receipts[model] = reverified
             if generation_identities(REPO_ROOT, base_env, reuse_settings) != identities:
                 raise RuntimeError("generation inputs changed during execution; retry before publication")
             source_manifest = json.loads((REPO_ROOT / "manifest.json").read_bytes())
             for model, run in (("ch1", latest_ch1), ("ch2", latest_ch2)):
                 try:
+                    # Keep the verified receipt on disk when the reused model just
+                    # passed pre-publish SHA-256 verification with matching metadata,
+                    # avoiding a redundant third full-tree hash pass.
+                    if (
+                        model in reverified_receipts
+                        and reverified_receipts[model]["run"] == run
+                        and reverified_receipts[model]["identity"] == identities[model]
+                        and reverified_receipts[model]["profile_steps"] == source_manifest[MODEL_FIELDS[model]][run]
+                    ):
+                        continue
                     reuse_store.record_validated(model, run, identities[model], source_manifest)
                 except (OSError, ValueError, KeyError, TypeError) as error:
                     log(f"model reuse receipt skipped for {model}: {type(error).__name__}")

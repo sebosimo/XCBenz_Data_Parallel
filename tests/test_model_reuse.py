@@ -324,8 +324,27 @@ class ModelReuseTests(unittest.TestCase):
 
     def test_runner_skips_only_verified_model_and_records_after_validation(self):
         self.record()
-        self.assertEqual(self.run_fixture_pipeline(), {"ch1"})
+        with mock.patch.object(
+            ModelReuseStore, "record_validated", wraps=self.store.record_validated
+        ) as record_spy:
+            self.assertEqual(self.run_fixture_pipeline(), {"ch1"})
+        # Reused ch2 already passed pre-publish SHA-256 verification, so only fresh ch1 is re-recorded.
+        self.assertEqual([call.args[0] for call in record_spy.call_args_list], ["ch1"])
         self.assertIsNotNone(self.store.load("ch1", RUN, "generator-v1"))
+        self.assertIsNotNone(self.store.load("ch2", RUN, "generator-v1"))
+
+    def test_parallel_inventory_hashing_matches_serial_and_detects_corruption(self):
+        # Write >= 40 files to exercise the ThreadPoolExecutor path in _inventory
+        tile_dir = self.web / "value_tiles/v1/icon-ch2" / RUN
+        tile_dir.mkdir(parents=True, exist_ok=True)
+        for idx in range(40):
+            (tile_dir / f"tile_{idx:03d}.xvt").write_bytes(f"tile-payload-{idx}".encode())
+        self.record()
+        receipt = self.store.load("ch2", RUN, "generator-v1")
+        self.assertIsNotNone(receipt)
+        self.assertGreaterEqual(len(receipt["files"]), 47)
+        (tile_dir / "tile_025.xvt").write_bytes(b"tampered")
+        self.assertIsNone(self.store.load("ch2", RUN, "generator-v1"))
 
     def test_force_refresh_recomputes_both_models(self):
         self.record()

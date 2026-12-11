@@ -14,6 +14,7 @@ import os
 import re
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable
 from pathlib import Path
 
@@ -115,16 +116,28 @@ def _validate_model_run(model: str, run: str) -> None:
         raise ValueError("invalid model reuse identity")
 
 
+def _hash_inventory_entry(path: Path, root: Path) -> tuple[str, list]:
+    before = path.stat()
+    digest = file_digest(path)
+    after = path.stat()
+    if any(getattr(before, key) != getattr(after, key) for key in (
+        "st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns",
+    )):
+        raise ValueError("model output changed during verification")
+    return path.relative_to(root).as_posix(), [before.st_size, digest]
+
+
 def _inventory(root: Path, model: str, run: str) -> dict:
     _validate_model_run(model, run)
-    inventory = {}
+    resolved_root = root.resolve()
+    candidates: list[Path] = []
     for product in PRODUCT_ROOTS:
         directory = root / product / f"icon-{model}" / run
         if not directory.exists():
             if product in REQUIRED_ROOTS:
                 raise ValueError(f"missing model product: {product}")
             continue
-        if directory.is_symlink() or not directory.resolve().is_relative_to(root.resolve()):
+        if directory.is_symlink() or not directory.resolve().is_relative_to(resolved_root):
             raise ValueError("model reuse directory escapes export root")
         files = 0
         for path in sorted(directory.rglob("*")):
@@ -132,20 +145,20 @@ def _inventory(root: Path, model: str, run: str) -> dict:
                 raise ValueError("model reuse does not accept symlinks")
             if not path.is_file():
                 continue
-            before = path.stat()
-            digest = file_digest(path)
-            after = path.stat()
-            if any(getattr(before, key) != getattr(after, key) for key in (
-                "st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns",
-            )):
-                raise ValueError("model output changed during verification")
-            inventory[path.relative_to(root).as_posix()] = [before.st_size, digest]
+            candidates.append(path)
             files += 1
-            if len(inventory) > MAX_FILES:
+            if len(candidates) > MAX_FILES:
                 raise ValueError("model reuse inventory exceeds its file budget")
         if not files and product in REQUIRED_ROOTS:
             raise ValueError(f"empty model product: {product}")
-    return inventory
+
+    workers = min(4, os.cpu_count() or 1)
+    if workers > 1 and len(candidates) >= 32:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            entries = list(pool.map(lambda p: _hash_inventory_entry(p, root), candidates))
+    else:
+        entries = [_hash_inventory_entry(path, root) for path in candidates]
+    return dict(entries)
 
 
 class ModelReuseStore:
