@@ -12,6 +12,7 @@ import shutil
 import struct
 import uuid
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Sequence
@@ -1336,6 +1337,7 @@ def _validate_variant(
                 for channel in typed_channels
             }
             parsed_tiles: dict[tuple[int, int], ParsedTile] = {}
+            decoded_sections: dict[tuple[int, int, str], bytes] = {}
             for tile_y in range(tile_grid.tiles_y):
                 for tile_x in range(tile_grid.tiles_x):
                     path = _tile_path(metadata_path, label, tile_x, tile_y, tier_id)
@@ -1357,6 +1359,7 @@ def _validate_variant(
                     tile_is_neutral = True
                     for section in tile.sections:
                         decoded = _decoded_section(section)
+                        decoded_sections[(tile_x, tile_y, section.channel.name)] = decoded
                         tile_is_neutral = tile_is_neutral and decoded == (
                             section.channel.neutral_bytes * section.decoded_cell_count
                         )
@@ -1379,33 +1382,48 @@ def _validate_variant(
                     ):
                         raise ValueError(f"{path} neutral tile declaration differs from its payload")
                     tile_count += 1
+            reconstructed_bytes = {
+                channel.name: bytes(reconstructed[channel.name])
+                for channel in typed_channels
+            }
             for channel in typed_channels:
-                decoded = bytes(reconstructed[channel.name])
+                decoded = reconstructed_bytes[channel.name]
                 encoded = pack_cloud_codes(decoded) if channel.is_cloud else decoded
                 actual_crc = f"{zlib.crc32(encoded) & 0xFFFFFFFF:08x}"
                 if declared_crc.get(channel.name) != actual_crc:
                     raise ValueError(
                         f"{metadata_path} {label} {channel.name} full-grid CRC mismatch"
                     )
+            missing_rows = {
+                channel.name: channel.missing_bytes * tile_grid.payload_width
+                for channel in typed_channels
+            }
             for tile_y in range(tile_grid.tiles_y):
                 for tile_x in range(tile_grid.tiles_x):
                     path = _tile_path(metadata_path, label, tile_x, tile_y, tier_id)
                     tile = parsed_tiles[(tile_x, tile_y)]
                     x_start = tile_x * tile_grid.core_width - HALO
                     y_start = tile_y * tile_grid.core_height - HALO
+                    x_inside = x_start >= 0 and x_start + tile_grid.payload_width <= tile_grid.width
                     for section in tile.sections:
-                        decoded = _decoded_section(section)
-                        expected_grid = bytes(reconstructed[section.channel.name])
+                        channel_name = section.channel.name
+                        decoded = decoded_sections[(tile_x, tile_y, channel_name)]
+                        expected_grid = reconstructed_bytes[channel_name]
                         cell_bytes = section.channel.cell_bytes
+                        row_bytes = tile_grid.payload_width * cell_bytes
+                        missing_row = missing_rows[channel_name]
                         for payload_y in range(tile_grid.payload_height):
                             source_y = y_start + payload_y
-                            row = decoded[
-                                payload_y * tile_grid.payload_width * cell_bytes :
-                                (payload_y + 1) * tile_grid.payload_width * cell_bytes
-                            ]
-                            expected_row = bytearray(
-                                section.channel.missing_bytes * tile_grid.payload_width
-                            )
+                            row_start = payload_y * row_bytes
+                            row = decoded[row_start : row_start + row_bytes]
+                            if 0 <= source_y < tile_grid.height and x_inside:
+                                source_offset = (source_y * tile_grid.width + x_start) * cell_bytes
+                                if row != expected_grid[source_offset : source_offset + row_bytes]:
+                                    raise ValueError(
+                                        f"{path} halo or outside-domain padding differs from its global grid"
+                                    )
+                                continue
+                            expected_row = bytearray(missing_row)
                             if 0 <= source_y < tile_grid.height:
                                 copy_x0 = max(0, x_start)
                                 copy_x1 = min(
@@ -1421,7 +1439,7 @@ def _validate_variant(
                                     expected_row[output_offset : output_offset + length] = (
                                         expected_grid[source_offset : source_offset + length]
                                     )
-                            if row != bytes(expected_row):
+                            if row != expected_row:
                                 raise ValueError(
                                     f"{path} halo or outside-domain padding differs from its global grid"
                                 )
@@ -1505,6 +1523,7 @@ def validate_value_tile_publication(
                 if recorded_metadata != actual_metadata:
                     raise ValueError(f"{revision_path} metadata file set differs from its record")
             validated_tile_paths: set[str] = set()
+            full_variant_jobs: list[tuple[Path, dict[str, Any]]] = []
             for metadata_record in metadata_records:
                 logical_path = str(metadata_record.get("logical_path") or "")
                 metadata_path = revision_root / logical_path
@@ -1520,22 +1539,34 @@ def validate_value_tile_publication(
                 if indexed_path != metadata_path:
                     raise ValueError(f"{model}/{run} variant {variant_key} metadata path is invalid")
                 if validate_fully:
-                    step_count, variant_tiles, variant_tile_paths = _validate_variant(
-                        metadata_path,
-                        metadata,
-                        recorded_tiles,
-                    )
+                    full_variant_jobs.append((metadata_path, metadata))
                 else:
                     _grid, _channels, steps, _tile_grids, variant_tiles = _validate_variant_declaration(
                         metadata_path,
                         metadata,
                     )
-                    step_count = len(steps)
-                    variant_tile_paths = set()
-                counts["variants"] += 1
-                counts["steps"] += step_count
-                counts["tiles"] += variant_tiles
-                validated_tile_paths.update(variant_tile_paths)
+                    counts["variants"] += 1
+                    counts["steps"] += len(steps)
+                    counts["tiles"] += variant_tiles
+            if full_variant_jobs:
+                workers = min(len(full_variant_jobs), max(1, min(4, os.cpu_count() or 1)))
+                if workers > 1:
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        futures = [
+                            pool.submit(_validate_variant, m_path, m_data, recorded_tiles)
+                            for m_path, m_data in full_variant_jobs
+                        ]
+                        variant_results = [future.result() for future in futures]
+                else:
+                    variant_results = [
+                        _validate_variant(m_path, m_data, recorded_tiles)
+                        for m_path, m_data in full_variant_jobs
+                    ]
+                for step_count, variant_tiles, variant_tile_paths in variant_results:
+                    counts["variants"] += 1
+                    counts["steps"] += step_count
+                    counts["tiles"] += variant_tiles
+                    validated_tile_paths.update(variant_tile_paths)
             if counts["tiles"] - run_tile_start != len(tile_records):
                 raise ValueError(f"{model}/{run} did not validate every recorded tile")
             if validate_fully and validated_tile_paths != set(recorded_tiles):

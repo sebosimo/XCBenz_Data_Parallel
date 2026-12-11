@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -216,7 +218,8 @@ def validate_map_encodings() -> tuple[int, int, int, int, int]:
                     f"{metadata_path} Sun+Rain step byte length mismatch: "
                     f"expected={expected_length} declared={declared} actual={actual}"
                 )
-            if any(byte >= 251 for byte in data):
+            arr = np.frombuffer(data, dtype=np.uint8)
+            if arr.size and int(arr.max()) >= 251:
                 raise ValueError(f"{metadata_path} Sun+Rain step uses reserved values")
     for metadata_path in cloud_metadata:
         payload = load_json(metadata_path)
@@ -251,15 +254,19 @@ def validate_map_encodings() -> tuple[int, int, int, int, int]:
                     f"{metadata_path} cloud step byte length mismatch: "
                     f"expected={expected_length} declared={declared} actual={actual}"
                 )
-            low = [byte & 0x0F for byte in data]
-            high = [byte >> 4 for byte in data]
-            codes = []
-            for idx in range(cell_count):
-                codes.append(low[idx // 2] if idx % 2 == 0 else high[idx // 2])
-            invalid = [code for code in codes if not (0 <= code <= 10 or code == 15)]
-            if invalid:
-                raise ValueError(f"{metadata_path} cloud step uses reserved code {invalid[0]}")
-            if cell_count % 2 == 1 and high[-1] != 15:
+            arr = np.frombuffer(data, dtype=np.uint8)
+            low = arr & 0x0F
+            high = arr >> 4
+            invalid_low = (low > 10) & (low != 15)
+            high_cells = high[:-1] if cell_count % 2 == 1 else high
+            invalid_high = (high_cells > 10) & (high_cells != 15)
+            if bool(invalid_low.any()) or bool(invalid_high.any()):
+                bad_low_idx = int(np.flatnonzero(invalid_low)[0]) * 2 if bool(invalid_low.any()) else cell_count
+                bad_high_idx = int(np.flatnonzero(invalid_high)[0]) * 2 + 1 if bool(invalid_high.any()) else cell_count
+                first_idx = min(bad_low_idx, bad_high_idx)
+                bad_code = int(low[first_idx // 2] if first_idx % 2 == 0 else high[first_idx // 2])
+                raise ValueError(f"{metadata_path} cloud step uses reserved code {bad_code}")
+            if cell_count % 2 == 1 and int(high[-1]) != 15:
                 raise ValueError(f"{metadata_path} cloud odd-cell padding nibble is not missing code 15")
     return len(wind_metadata), len(sunshine_metadata), len(rain_metadata), len(sunrain_metadata), len(cloud_metadata)
 
