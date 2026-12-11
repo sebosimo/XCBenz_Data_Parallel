@@ -80,7 +80,7 @@ class ForecastPublicationTests(unittest.TestCase):
             (self.root / name).write_text("test placeholder")
         self.calls = self.root / "calls.jsonl"
 
-    def publish(self, fault=""):
+    def publish(self, fault="", extra_env=None):
         # A fresh environment cannot pick up production credentials or endpoints.
         env = {
             "PATH": f"{self.bin}:{os.defpath}",
@@ -107,6 +107,8 @@ class ForecastPublicationTests(unittest.TestCase):
             "TEST_FAULT": fault,
             "TEST_CALLS": str(self.calls),
         }
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(
             ["bash", str(SCRIPT)],
             cwd=self.root,
@@ -163,6 +165,71 @@ class ForecastPublicationTests(unittest.TestCase):
         self.assertEqual(sum(command == "rsync" for command, _ in calls), 2)
         self.assertEqual((self.current / "old-forecast").read_text(), "old")
         self.assert_unrelated_candidate_preserved()
+
+    def test_upload_passes_relative_link_dest_and_opt_out(self):
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        upload_calls = [args for cmd, args in calls if cmd == "rsync" and "_upload_tmp_test/web_exports/" in args[-1]]
+        self.assertEqual(len(upload_calls), 1)
+        self.assertIn("--link-dest=../../web_exports", upload_calls[0])
+        self.assertIn("--no-owner", upload_calls[0])
+        self.assertIn("--no-group", upload_calls[0])
+
+        self.calls.unlink()
+        (self.current / "manifest.json").unlink()
+        result_off = self.publish(extra_env={"DEPLOY_RSYNC_LINK_DEST": "false"})
+        self.assertEqual(result_off.returncode, 0, result_off.stdout + result_off.stderr)
+        calls_off = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        upload_off = [args for cmd, args in calls_off if cmd == "rsync" and "_upload_tmp_test/web_exports/" in args[-1]]
+        self.assertEqual(len(upload_off), 1)
+        self.assertNotIn("--link-dest=../../web_exports", upload_off[0])
+
+    def test_real_rsync_hardlinks_unchanged_files_and_isolates_modified_files(self):
+        import shutil
+        real_rsync = shutil.which("rsync")
+        if real_rsync is None:
+            self.skipTest("rsync not available")
+
+        # Seed an unchanged retained file with identical mtime+size in current & candidate
+        retained_cur = self.current / "wind_maps/icon-ch2/20261211_0000/H00.bin"
+        retained_cur.parent.mkdir(parents=True, exist_ok=True)
+        retained_cur.write_bytes(b"immutable-forecast-payload")
+        retained_cand = self.candidate / "wind_maps/icon-ch2/20261211_0000/H00.bin"
+        retained_cand.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(retained_cur, retained_cand)
+
+        # Seed a mutable file that changes between current and candidate
+        (self.current / "locations.json").write_text('{"old":true}')
+        (self.candidate / "locations.json").write_text('{"new":true,"v":2}')
+        old_locations_ino = (self.current / "locations.json").stat().st_ino
+        old_retained_ino = retained_cur.stat().st_ino
+
+        # Replace fake rsync with a wrapper calling real rsync locally (stripping test@fixture: and -e)
+        real_wrapper = (
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            "out, it = [], iter(sys.argv[1:])\n"
+            "for a in it:\n"
+            "    if a == '-e':\n"
+            "        next(it); continue\n"
+            "    out.append(a.removeprefix('test@fixture:'))\n"
+            f"sys.exit(subprocess.call([{real_rsync!r}, *out]))\n"
+        )
+        (self.bin / "rsync").write_text(real_wrapper)
+        (self.bin / "rsync").chmod(0o755)
+
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        new_retained = self.current / "wind_maps/icon-ch2/20261211_0000/H00.bin"
+        self.assertEqual(new_retained.stat().st_ino, old_retained_ino)
+        self.assertEqual(new_retained.read_bytes(), b"immutable-forecast-payload")
+
+        # Modified file must have a fresh inode; _previous_web_exports stays untouched
+        self.assertNotEqual((self.current / "locations.json").stat().st_ino, old_locations_ino)
+        self.assertEqual((self.remote / "_previous_web_exports/locations.json").read_text(), '{"old":true}')
+        self.assertEqual(json.loads((self.current / "locations.json").read_text()), {"new": True, "v": 2})
 
 
 if __name__ == "__main__":

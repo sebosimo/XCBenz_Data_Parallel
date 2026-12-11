@@ -133,6 +133,7 @@ DEPLOY_CANDIDATE_DELETE_AFTER_SECONDS="${DEPLOY_CANDIDATE_DELETE_AFTER_SECONDS:-
 DEPLOY_CAPACITY_PROBE_MAX_BYTES="${DEPLOY_CAPACITY_PROBE_MAX_BYTES:-16777216}"
 DEPLOY_ACCOUNT_QUOTA_BYTES="${DEPLOY_ACCOUNT_QUOTA_BYTES:-0}"
 DEPLOY_ACCOUNT_QUOTA_RESERVE_BYTES="${DEPLOY_ACCOUNT_QUOTA_RESERVE_BYTES:-5368709120}"
+DEPLOY_RSYNC_LINK_DEST="${DEPLOY_RSYNC_LINK_DEST:-true}"
 DEPLOY_ACCOUNT_QUOTA_USAGE_ROOT="${DEPLOY_ACCOUNT_QUOTA_USAGE_ROOT:-.}"
 DEPLOY_LOCK_PROTOCOL_VERSION=1
 REMOTE_QUARANTINE_ROOT="$REMOTE_ROOT/.xcbenz_web_exports_publish.quarantine"
@@ -494,9 +495,23 @@ if [[ -f "deploy/infomaniak-data.htaccess" ]]; then
     rsync -az -e "$RSYNC_SSH" "deploy/infomaniak-data.htaccess" "$SSH_TARGET:$REMOTE_ROOT/.htaccess"
 fi
 
+UPLOAD_RSYNC_ARGS=(
+  -az
+  --no-owner
+  --no-group
+  --delete
+  --skip-compress=br/gz/xvt/png/jpg/jpeg/webp
+)
+if [[ "$DEPLOY_RSYNC_LINK_DEST" == "true" ]]; then
+  # Relative to destination ($REMOTE_TMP/web_exports) -> $REMOTE_ROOT/web_exports.
+  # Unchanged retained/reused files are hardlinked server-side instead of re-uploaded;
+  # modified files are written to new inodes without touching $REMOTE_CURRENT.
+  UPLOAD_RSYNC_ARGS+=(--link-dest=../../web_exports)
+fi
+
 log "Uploading $WEB_EXPORT_DIR to $REMOTE_TMP/web_exports"
 retry "upload $WEB_EXPORT_DIR" \
-  rsync -az --delete -e "$RSYNC_SSH" "$WEB_EXPORT_DIR/" "$SSH_TARGET:$REMOTE_TMP/web_exports/"
+  rsync "${UPLOAD_RSYNC_ARGS[@]}" -e "$RSYNC_SSH" "$WEB_EXPORT_DIR/" "$SSH_TARGET:$REMOTE_TMP/web_exports/"
 
 acquire_remote_lock
 assert_remote_lease
