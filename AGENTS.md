@@ -24,8 +24,10 @@ Related repositories:
   primary forecast timer is inactive; that server runs greenfield live data.
 
 The runner and poller retain their historical `coding_server` filenames, but
-production invokes them from the weather-server image. See
-`deploy/weather-server/README.md` for the current entry point.
+production invokes them from the weather-server image
+(`deploy/weather-server/Dockerfile` and `run_forecast.sh`). Server operations
+docs live in the private `sebosimo/Hetzner_Server` repo under `forecast-ops/`;
+keep server paths, hostnames and runbooks out of this public repository.
 
 Rules of thumb:
 

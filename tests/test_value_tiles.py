@@ -628,7 +628,6 @@ class ValueTileGenerationTests(unittest.TestCase):
         production_deploy = (root / "scripts/deploy_data_infomaniak.sh").read_text(encoding="utf-8")
         staging_deploy = (root / "scripts/deploy_value_tiles_staging_infomaniak.sh").read_text(encoding="utf-8")
         workflow = (root / ".github/workflows/daily_plot.yml").read_text(encoding="utf-8")
-        coding_server_env = (root / "deploy/coding-server-pipeline.env.example").read_text(encoding="utf-8")
         self.assertIn("application/octet-stream .bin .xvt", staging)
         self.assertIn("max-age=31536000, immutable", staging)
         cache_block = staging.split('<FilesMatch "\\.(bin|xvt|json|geojson)$">', 1)[1].split(
@@ -711,7 +710,6 @@ class ValueTileGenerationTests(unittest.TestCase):
         )
         self.assertNotIn("deploy_data_infomaniak.sh", staging_deploy)
         self.assertIn("ENABLE_VALUE_TILES: ${{ vars.ENABLE_VALUE_TILES || 'false' }}", workflow)
-        self.assertIn("ENABLE_VALUE_TILES=false", coding_server_env)
 
 
 class ValueTileRemoteValidationTests(unittest.TestCase):
