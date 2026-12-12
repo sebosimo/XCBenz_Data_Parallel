@@ -114,6 +114,70 @@ class PublishFreshnessGuardTests(unittest.TestCase):
                 ["wind/ch1:missing=20260807_1200"],
             )
 
+    def test_product_guard_allows_multi_cycle_catchup_when_products_match_manifest(self):
+        candidate_root = Path("candidate")
+        current_root = Path("current")
+        manifests = {
+            candidate_root / "manifest.json": nested_manifest(
+                ["20261212_0300", "20261212_0000", "20261211_0300"],
+                ["20261212_0000", "20261211_1800", "20261211_0000"],
+            ),
+            candidate_root / "wind_maps/manifest.json": nested_manifest(
+                ["20261212_0300", "20261212_0000", "20261211_0300"],
+                ["20261212_0000", "20261211_1800", "20261211_0000"],
+            ),
+            current_root / "wind_maps/manifest.json": nested_manifest(
+                ["20261211_1800", "20261211_1500", "20261211_0300", "20261210_0300"],
+                ["20261211_1800", "20261211_1200", "20261211_0000", "20261210_0000"],
+            ),
+        }
+        with mock.patch.object(
+            guard_publish_freshness,
+            "load_json_object",
+            side_effect=lambda path, missing_ok=False: manifests.get(path, {}),
+        ):
+            self.assertEqual(
+                guard_publish_freshness.product_history_reasons(
+                    candidate_root,
+                    current_root,
+                    required_products=("wind",),
+                    require_value_tiles=False,
+                ),
+                [],
+            )
+
+    def test_product_guard_rejects_missing_newer_run_during_multi_cycle_catchup(self):
+        candidate_root = Path("candidate")
+        current_root = Path("current")
+        manifests = {
+            candidate_root / "manifest.json": nested_manifest(
+                ["20261212_0300", "20261212_0000", "20261211_0300"],
+                ["20261212_0000", "20261211_1800", "20261211_0000"],
+            ),
+            candidate_root / "wind_maps/manifest.json": nested_manifest(
+                ["20261212_0300", "20261211_0300"],
+                ["20261212_0000", "20261211_1800", "20261211_0000"],
+            ),
+            current_root / "wind_maps/manifest.json": nested_manifest(
+                ["20261211_1800", "20261211_1500", "20261211_0300", "20261210_0300"],
+                ["20261211_1800", "20261211_1200", "20261211_0000", "20261210_0000"],
+            ),
+        }
+        with mock.patch.object(
+            guard_publish_freshness,
+            "load_json_object",
+            side_effect=lambda path, missing_ok=False: manifests.get(path, {}),
+        ):
+            self.assertEqual(
+                guard_publish_freshness.product_history_reasons(
+                    candidate_root,
+                    current_root,
+                    required_products=("wind",),
+                    require_value_tiles=False,
+                ),
+                ["wind/ch1:missing=20261212_0000"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

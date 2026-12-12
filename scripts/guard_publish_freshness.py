@@ -100,8 +100,7 @@ def product_history_reasons(
         for model_key in MODELS:
             candidate_runs = manifest_run_tags(candidate_product, model_key)
             current_runs = manifest_run_tags(current_product, model_key)
-            candidate_latest = _latest(manifest_run_tags(candidate, model_key))
-            policy_candidate = {candidate_latest} if candidate_latest else set()
+            policy_candidate = manifest_run_tags(candidate, model_key)
             required = required_retained_runs(
                 current_runs,
                 policy_candidate,

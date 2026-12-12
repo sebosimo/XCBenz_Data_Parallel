@@ -16,7 +16,6 @@ import re
 import stat
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable
 from pathlib import Path
 
@@ -168,13 +167,7 @@ def _inventory(root: Path, model: str, run: str) -> dict:
         if not files and product in REQUIRED_ROOTS:
             raise ValueError(f"empty model product: {product}")
 
-    workers = min(4, os.cpu_count() or 1)
-    if workers > 1 and len(candidates) >= 32:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            entries = list(pool.map(lambda p: _hash_inventory_entry(p, root), candidates))
-    else:
-        entries = [_hash_inventory_entry(path, root) for path in candidates]
-    return dict(entries)
+    return dict(_hash_inventory_entry(path, root) for path in candidates)
 
 
 class ModelReuseStore:
