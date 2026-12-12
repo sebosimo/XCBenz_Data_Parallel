@@ -173,6 +173,7 @@ class ForecastPublicationTests(unittest.TestCase):
         upload_calls = [args for cmd, args in calls if cmd == "rsync" and "_upload_tmp_test/web_exports/" in args[-1]]
         self.assertEqual(len(upload_calls), 1)
         self.assertIn("--link-dest=../../web_exports", upload_calls[0])
+        self.assertIn("--whole-file", upload_calls[0])
         self.assertIn("--no-owner", upload_calls[0])
         self.assertIn("--no-group", upload_calls[0])
 

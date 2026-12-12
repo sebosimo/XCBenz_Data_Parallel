@@ -497,6 +497,7 @@ fi
 
 UPLOAD_RSYNC_ARGS=(
   -az
+  --whole-file
   --no-owner
   --no-group
   --delete
@@ -505,7 +506,9 @@ UPLOAD_RSYNC_ARGS=(
 if [[ "$DEPLOY_RSYNC_LINK_DEST" == "true" ]]; then
   # Relative to destination ($REMOTE_TMP/web_exports) -> $REMOTE_ROOT/web_exports.
   # Unchanged retained/reused files are hardlinked server-side instead of re-uploaded;
-  # modified files are written to new inodes without touching $REMOTE_CURRENT.
+  # modified files are transferred whole (--whole-file avoids rsync 3.2.7->3.2.3
+  # delta-transfer checksum verification failures against --link-dest basis files)
+  # and written to new inodes without touching $REMOTE_CURRENT.
   UPLOAD_RSYNC_ARGS+=(--link-dest=../../web_exports)
 fi
 
