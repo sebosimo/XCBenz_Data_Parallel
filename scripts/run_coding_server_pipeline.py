@@ -173,11 +173,15 @@ class ResourceMonitor:
         max_cpu_percent: float,
         max_load_percent: float,
         min_available_mb: float,
+        job_reserve_mb: int = 0,
     ) -> None:
         self.sample_seconds = sample_seconds
         self.max_cpu_percent = max_cpu_percent
         self.max_load_percent = max_load_percent
         self.min_available_mb = min_available_mb
+        if job_reserve_mb < 0:
+            raise ValueError("job reserve cannot be negative")
+        self.job_reserve_mb = job_reserve_mb
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -224,13 +228,48 @@ class ResourceMonitor:
         with self._lock:
             return ResourceSnapshot(**self._snapshot.__dict__)
 
-    def can_start_job(self) -> tuple[bool, list[str]]:
+    @staticmethod
+    def _container_available_mb(root: Path = Path("/sys/fs/cgroup")) -> float | None:
+        # A private cgroup v2 namespace exposes the worker's own limit here.
+        limit = (root / "memory.max").read_text().strip()
+        if limit == "max":
+            return None
+        current = int((root / "memory.current").read_text())
+        stats = dict(line.split() for line in (root / "memory.stat").read_text().splitlines())
+        reclaimable = min(current, int(stats.get("inactive_file", 0)))
+        return (int(limit) - current + reclaimable) / 2**20
+
+    def _growth_mb(self, pids: list[int]) -> float:
+        # Charge one full launch and any unallocated part of active jobs.
+        required = float(self.job_reserve_mb)
+        for pid in pids:
+            try:
+                status = Path(f"/proc/{pid}/status").read_text()
+                rss = next(float(line.split()[1]) / 1024 for line in status.splitlines()
+                           if line.startswith("VmRSS:"))
+            except (OSError, StopIteration, ValueError, IndexError):
+                rss = 0.0
+            required += max(0.0, self.job_reserve_mb - rss)
+        return required
+
+    def can_start_job(self, pids: list[int]) -> tuple[bool, list[str]]:
         snap = self.snapshot()
         reasons: list[str] = []
-        if snap.mem_available_mb is not None and snap.mem_available_mb < self.min_available_mb:
-            reasons.append(
-                f"available RAM {snap.mem_available_mb:.0f} MB < floor {self.min_available_mb:.0f} MB"
-            )
+        # Refresh only RAM here. Back-to-back CPU samples corrupt the interval estimate.
+        growth = self._growth_mb(pids) if self.job_reserve_mb else 0
+        available, _ = self._read_memory_mb()
+        required = self.min_available_mb + growth
+        if available is None and self.job_reserve_mb:
+            reasons.append("host memory unavailable")
+        elif available is not None and available < required:
+            reasons.append(f"available RAM {available:.0f} MiB < floor plus growth {required:.0f} MiB")
+        if self.job_reserve_mb:
+            try:
+                room = self._container_available_mb()
+                if room is not None and room < growth:
+                    reasons.append(f"container headroom {room:.0f} MiB < growth {growth:.0f} MiB")
+            except (OSError, ValueError):
+                reasons.append("cannot read cgroup v2 memory budget")
         if snap.cpu_percent is not None and snap.cpu_percent > self.max_cpu_percent:
             reasons.append(f"CPU {snap.cpu_percent:.1f}% > limit {self.max_cpu_percent:.1f}%")
         if snap.load1 is not None:
@@ -629,6 +668,7 @@ def run_parallel_jobs(
     running: dict[str, tuple[subprocess.Popen[Any], Any, Path]] = {}
     failures: list[tuple[str, int, Path]] = []
     last_wait_reason = ""
+    idle_since = None
 
     while pending or running:
         for name, (proc, handle, job_log) in list(running.items()):
@@ -648,14 +688,20 @@ def run_parallel_jobs(
             pending.clear()
 
         while pending and len(running) < max_jobs:
-            ok, reasons = monitor.can_start_job()
+            ok, reasons = monitor.can_start_job([proc.pid for proc, _, _ in running.values()])
             if not ok:
+                if not running and monitor.job_reserve_mb:
+                    if idle_since is None:
+                        idle_since = time.monotonic()
+                    elif time.monotonic() - idle_since >= 600:
+                        raise SystemExit("Resource admission blocked for 10 minutes: " + "; ".join(reasons))
                 reason = "; ".join(reasons)
                 if reason != last_wait_reason:
                     log(f"waiting to start more jobs: {reason}")
                     last_wait_reason = reason
                 break
             last_wait_reason = ""
+            idle_since = None
             job_index = 0
             if max_ch1_jobs > 0:
                 active_ch1 = sum(1 for name in running if name.startswith("ch1-"))
@@ -1001,6 +1047,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-cpu-percent", type=float, default=parse_float_env("XCBENZ_LOCAL_MAX_CPU_PERCENT", 88.0))
     parser.add_argument("--max-load-percent", type=float, default=parse_float_env("XCBENZ_LOCAL_MAX_LOAD_PERCENT", 110.0))
     parser.add_argument("--min-available-mb", type=float, default=parse_float_env("XCBENZ_LOCAL_MIN_AVAILABLE_MB", 4096.0))
+    parser.add_argument("--job-reserve-mb", type=int, default=parse_int_env("XCBENZ_LOCAL_JOB_RESERVE_MB", 0),
+                        help="Expected resident MiB per fetch job. Positive values require Linux cgroup v2.")
     parser.add_argument("--resource-sample-seconds", type=float, default=parse_float_env("XCBENZ_RESOURCE_SAMPLE_SECONDS", 15.0))
     parser.add_argument("--run-dir", default=os.getenv("XCBENZ_LOCAL_RUN_DIR"))
     parser.add_argument("--lock-file", default=os.getenv("XCBENZ_LOCAL_LOCK_FILE", "/run/lock/xcbenz-coding-server-forecast.lock"))
@@ -1063,7 +1111,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     max_jobs = args.max_jobs if args.max_jobs > 0 else auto_max_jobs(len(jobs))
     log(
         f"job plan: {len(jobs)} fetch jobs, max_jobs={max_jobs}, layout={args.job_layout}, "
-        f"max_ch1_jobs={args.max_ch1_jobs}, "
+        f"max_ch1_jobs={args.max_ch1_jobs}, job_reserve_mb={args.job_reserve_mb}, "
         f"ch1_chunk_size={args.ch1_chunk_size}, ch2_chunk_size={args.ch2_chunk_size}, "
         f"prefetch_next_horizon={args.prefetch_next_horizon}, "
         f"release_profile_only_fields={args.release_profile_only_fields}, "
@@ -1140,6 +1188,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
         max_cpu_percent=args.max_cpu_percent,
         max_load_percent=args.max_load_percent,
         min_available_mb=args.min_available_mb,
+        job_reserve_mb=args.job_reserve_mb,
     )
     monitor.start()
     try:

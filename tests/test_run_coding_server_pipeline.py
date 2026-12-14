@@ -127,6 +127,45 @@ class RunCodingServerPipelineTests(unittest.TestCase):
         self.assertIn("ch1-profile-H034_H045", names)
         self.assertNotIn("ch1-profile-H017_H045", names)
 
+    def test_admission_refreshes_memory_and_reserves_unallocated_growth(self):
+        monitor = runner.ResourceMonitor(sample_seconds=15, max_cpu_percent=88,
+                                         max_load_percent=110, min_available_mb=4096,
+                                         job_reserve_mb=2048)
+        with mock.patch.object(monitor, "_read_memory_mb", side_effect=[
+            (7500, 16000), (7500, 16000), (9100, 16000), (6000, 16000),
+        ]), mock.patch.object(monitor, "_container_available_mb", return_value=8000), \
+                mock.patch.object(Path, "read_text", return_value="VmRSS: 512000 kB"):
+            self.assertTrue(monitor.can_start_job([])[0])
+            self.assertFalse(monitor.can_start_job([1])[0])
+            self.assertTrue(monitor.can_start_job([1])[0])
+            self.assertFalse(monitor.can_start_job([])[0])
+
+    def test_container_budget_and_missing_metrics(self):
+        monitor = runner.ResourceMonitor(sample_seconds=15, max_cpu_percent=88,
+                                         max_load_percent=110, min_available_mb=4096,
+                                         job_reserve_mb=2048)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "memory.max").write_text(str(4096 << 20))
+            (root / "memory.current").write_text(str(3800 << 20))
+            (root / "memory.stat").write_text(f"inactive_file {300 << 20}\n")
+            self.assertEqual(monitor._container_available_mb(root), 596)
+            (root / "memory.max").write_text("max")
+            self.assertIsNone(monitor._container_available_mb(root))
+        with mock.patch.object(monitor, "_read_memory_mb", return_value=(14000, 16000)), \
+                mock.patch.object(monitor, "_container_available_mb", side_effect=[596, OSError(), 3000]):
+            self.assertFalse(monitor.can_start_job([])[0])
+            self.assertFalse(monitor.can_start_job([])[0])
+            self.assertTrue(monitor.can_start_job([])[0])
+
+    def test_admission_timeout_releases_idle_runner_for_retry(self):
+        monitor = mock.Mock(job_reserve_mb=2048)
+        monitor.can_start_job.return_value = (False, ["low memory"])
+        with mock.patch.object(runner.time, "monotonic", side_effect=[0, 601]), \
+                mock.patch.object(runner.time, "sleep"), self.assertRaisesRegex(SystemExit, "low memory"):
+            runner.run_parallel_jobs([runner.Job("job", [], {})], max_jobs=1,
+                                     monitor=monitor, log_dir=Path("."))
+
     def test_resource_monitor_records_filesystem_disk_high_water(self):
         monitor = runner.ResourceMonitor(
             sample_seconds=15,
