@@ -19,6 +19,8 @@ with open(os.environ["TEST_CALLS"], "a") as log:
     log.write(json.dumps([command, args]) + "\n")
 if command == "ssh":
     script = args[-1]
+    if fault == "probe" and "echo present" in script:
+        sys.exit(255)
     if fault == "foreign-owner" and "ownership lost before commit" in script:
         (root / ".xcbenz_web_exports_publish.lock/owner").write_text("successor")
     sys.exit(subprocess.call(["/bin/sh", "-c", script]))
@@ -218,6 +220,22 @@ class ForecastPublicationTests(unittest.TestCase):
                 break
             time.sleep(.02)
         self.assertFalse(retired.exists())
+
+    def test_manifest_probe_transport_error_never_skips_freshness(self):
+        (self.current / "manifest.json").write_text('{"existing":true}')
+        result = self.publish("probe")
+        self.assertEqual(result.returncode, 255, result.stdout + result.stderr)
+        self.assertIn("check current production manifest failed after 2 attempt", result.stdout)
+        self.assertTrue((self.current / "old-forecast").is_file())
+        self.assertFalse((self.remote / ".xcbenz_web_exports_publish.lock").exists())
+        self.assert_unrelated_candidate_preserved()
+
+    def test_live_exclusion_requires_a_real_directory(self):
+        (self.candidate / "webcams").symlink_to(self.current / "webcams")
+        result = self.publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unsafe live directory", result.stderr)
+        self.assertFalse(self.calls.exists())
 
     def test_promotion_failure_restores_both_generations(self):
         previous = self.remote / "_previous_web_exports"

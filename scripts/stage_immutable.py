@@ -100,6 +100,8 @@ def inventory(root):
         with os.scandir(directory) as entries:
             for entry in entries:
                 if directory == root and entry.name in LIVE:
+                    if not entry.is_dir(follow_symlinks=False):
+                        raise ValueError(f"unsafe live directory: {entry.path}")
                     continue
                 if directory == root and entry.name == "web_exports_staging":
                     raise ValueError("unfinished forecast staging directory")

@@ -212,8 +212,26 @@ preflight_remote_capacity() {
     "
 }
 
+probe_current_manifest() {
+  # Only an explicit empty-site reply can bypass the downgrade check.
+  manifest_state="$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
+    set -e
+    cd '$REMOTE_ROOT'
+    if [ -f web_exports/manifest.json ]; then
+      echo present
+    elif [ ! -e web_exports ] || { [ -x web_exports ] && [ ! -e web_exports/manifest.json ]; }; then
+      echo missing
+    else
+      exit 46
+    fi
+  ")" || return $?
+  [[ "$manifest_state" == present || "$manifest_state" == missing ]]
+}
+
 check_publish_freshness() {
-  if ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "test -f '$REMOTE_CURRENT/manifest.json'"; then
+  local manifest_state
+  retry "check current production manifest" probe_current_manifest
+  if [[ "$manifest_state" == present ]]; then
     rm -rf "$CURRENT_MANIFEST_DIR"
     mkdir -p "$CURRENT_MANIFEST_DIR"
     retry "download current production manifests" \
