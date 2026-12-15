@@ -50,7 +50,12 @@ require_env INFOMANIAK_DATA_ROOT
 INFOMANIAK_PORT="${INFOMANIAK_PORT:-22}"
 DATA_HOST_BASE_URL="${DATA_HOST_BASE_URL:-https://data.xcbenz.com}"
 WEB_EXPORT_DIR="${WEB_EXPORT_DIR:-web_exports}"
-RELEASE_ID="${RELEASE_ID:-$(date -u +'%Y%m%dT%H%M%SZ')}"
+attempt_id="$$-$RANDOM-$RANDOM"
+RELEASE_ID="${RELEASE_ID:-$(date -u +'%Y%m%dT%H%M%SZ')-$attempt_id}"
+[[ "$RELEASE_ID" =~ ^[0-9A-Za-z._-]+$ ]] || fail "unsafe release identifier"
+LOCK_ID="${LOCK_ID:-forecast-$RELEASE_ID-$attempt_id}"
+[[ "$LOCK_ID" =~ ^[0-9A-Za-z._-]+$ ]] || fail "unsafe lock identifier"
+candidate_owner="$LOCK_ID-$attempt_id"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 command -v "$PYTHON_BIN" >/dev/null 2>&1 \
@@ -78,7 +83,7 @@ lock_acquired=false
 if [[ -n "${INFOMANIAK_SSH_KEY_PATH:-}" ]]; then
   KEY_FILE="$INFOMANIAK_SSH_KEY_PATH"
 elif [[ -n "${INFOMANIAK_SSH_KEY:-}" ]]; then
-  KEY_FILE="${RUNNER_TEMP:-/tmp}/infomaniak_data_deploy_key"
+  KEY_FILE="${RUNNER_TEMP:-/tmp}/infomaniak_data_deploy_key_$attempt_id"
   printf '%s\n' "$INFOMANIAK_SSH_KEY" > "$KEY_FILE"
   chmod 600 "$KEY_FILE"
   cleanup_key=true
@@ -93,7 +98,7 @@ fi
 if [[ -n "${INFOMANIAK_KNOWN_HOSTS_PATH:-}" ]]; then
   KNOWN_HOSTS_FILE="$INFOMANIAK_KNOWN_HOSTS_PATH"
 elif [[ -n "${INFOMANIAK_KNOWN_HOSTS:-}" ]]; then
-  KNOWN_HOSTS_FILE="${RUNNER_TEMP:-/tmp}/infomaniak_data_known_hosts_$RELEASE_ID"
+  KNOWN_HOSTS_FILE="${RUNNER_TEMP:-/tmp}/infomaniak_data_known_hosts_$attempt_id"
   printf '%s\n' "$INFOMANIAK_KNOWN_HOSTS" > "$KNOWN_HOSTS_FILE"
   chmod 600 "$KNOWN_HOSTS_FILE"
   cleanup_known_hosts=true
@@ -122,8 +127,7 @@ REMOTE_PREVIOUS="$REMOTE_ROOT/_previous_web_exports"
 REMOTE_RETIRED="$REMOTE_ROOT/.xcbenz_retired_forecast"
 GC_GUARD="$REMOTE_ROOT/.xcbenz_retired_forecast.guard"
 REMOTE_LOCK="$REMOTE_ROOT/.xcbenz_web_exports_publish.lock"
-CURRENT_MANIFEST_DIR="${RUNNER_TEMP:-/tmp}/xcbenz_current_manifests_${RELEASE_ID}"
-LOCK_ID="${LOCK_ID:-forecast-$RELEASE_ID-$$}"
+CURRENT_MANIFEST_DIR="${RUNNER_TEMP:-/tmp}/xcbenz_current_manifests_${RELEASE_ID}_$attempt_id"
 source "$(dirname "$0")/publication_lease.sh"
 
 maintain_remote_candidates() {
@@ -164,6 +168,16 @@ maintain_remote_candidates() {
     "
 }
 
+# Also drain at rotation in case another publisher committed after our
+# preflight. Never wait for cleanup while holding the lease heartbeat guard.
+drain_retired="
+    exec 8>'$GC_GUARD'
+    flock -w 120 8 || exit 45
+    if [ -e '$REMOTE_RETIRED' ] || [ -L '$REMOTE_RETIRED' ]; then
+      nice -n 19 rm -r -- '$REMOTE_RETIRED'
+    fi
+"
+
 preflight_remote_capacity() {
   log "Preflighting remote capacity for ${local_bytes} bytes and ${local_inodes} files"
   if (( DEPLOY_ACCOUNT_QUOTA_BYTES == 0 )); then
@@ -175,12 +189,9 @@ preflight_remote_capacity() {
       mkdir -p '$REMOTE_ROOT'
       # Bound retired storage to one generation. Finish interrupted cleanup
       # before accounting for free space, without touching either rollback slot.
-      exec 8>'$GC_GUARD'
-      flock -w 120 8
-      if [ -d '$REMOTE_RETIRED' ]; then
-        nice -n 19 rm -r -- '$REMOTE_RETIRED'
-      fi
-      probe='$REMOTE_ROOT/.xcbenz_capacity_probe_$RELEASE_ID'
+      $drain_retired
+      flock -u 8
+      probe='$REMOTE_ROOT/.xcbenz_capacity_probe_$attempt_id'
       cleanup_probe() { rm -f \"\$probe\"; }
       trap cleanup_probe 0 HUP INT TERM
       probe_bytes='$DEPLOY_CAPACITY_PROBE_MAX_BYTES'
@@ -269,7 +280,9 @@ cleanup_remote_upload_candidate() {
         '$REMOTE_ROOT'/_upload_tmp_*) ;;
         *) echo 'Refusing to remove unexpected remote upload path' >&2; exit 58 ;;
       esac
-      rm -rf -- '$REMOTE_TMP'
+      if [ ! -L '$REMOTE_TMP' ] && [ \"\$(cat '$REMOTE_TMP/.owner' 2>/dev/null || true)\" = '$candidate_owner' ]; then
+        rm -r -- '$REMOTE_TMP'
+      fi
     "
 }
 
@@ -279,21 +292,21 @@ cleanup() {
   if [[ "$lock_acquired" == "true" ]]; then
     release_remote_lock || log "remote publish lease release failed during cleanup"
   fi
-  if (( exit_code != 0 )) && [[ "$candidate_owned" == true ]]; then
+  if (( exit_code != 0 )) && [[ "$candidate_pending" == true ]]; then
     cleanup_remote_upload_candidate \
       || log "failed remote upload candidate cleanup will be handled by retention maintenance"
   fi
   rm -rf "$CURRENT_MANIFEST_DIR"
+  close_publish_transport
   if [[ "$cleanup_key" == "true" ]]; then
     rm -f "$KEY_FILE"
   fi
   if [[ "$cleanup_known_hosts" == "true" ]]; then
     rm -f "$KNOWN_HOSTS_FILE"
   fi
-  close_publish_transport
   return "$exit_code"
 }
-candidate_owned=false
+candidate_pending=false
 trap cleanup EXIT
 open_publish_transport
 
@@ -301,9 +314,19 @@ preflight_remote_capacity
 phase_done capacity
 
 log "Preparing remote upload directory $REMOTE_TMP"
+# Cleanup can run even if every creation reply is lost. The attempt token
+# prevents a colliding release ID from reusing or deleting another upload.
+candidate_pending=true
 retry "prepare remote upload directory" \
-  ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "mkdir '$REMOTE_TMP' && mkdir '$REMOTE_TMP/web_exports'"
-candidate_owned=true
+  ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
+    set -eu
+    if mkdir '$REMOTE_TMP' 2>/dev/null; then
+      printf '%s\\n' '$candidate_owner' > '$REMOTE_TMP/.owner'
+    fi
+    test ! -L '$REMOTE_TMP' || exit 58
+    test \"\$(cat '$REMOTE_TMP/.owner' 2>/dev/null || true)\" = '$candidate_owner' || exit 58
+    mkdir -p '$REMOTE_TMP/web_exports'
+  "
 
 if [[ -f "deploy/infomaniak-data.htaccess" ]]; then
   log "Uploading data host .htaccess"
@@ -381,6 +404,7 @@ retry "switch remote web_exports directory" \
   ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
     set -e
     command -v flock >/dev/null 2>&1 || { echo 'Remote host requires flock for publish fencing' >&2; exit 57; }
+    $drain_retired
     exec 9>'$REMOTE_LOCK_GUARD'
     flock -w '$DEPLOY_LOCK_RELEASE_TIMEOUT_SECONDS' 9 || { echo 'Timed out waiting for publish mutation guard' >&2; exit 52; }
     (
@@ -399,9 +423,7 @@ retry "switch remote web_exports directory" \
     # Fence the entire rotation. A lost SSH reply must never rotate a
     # second time after the candidate has already been consumed.
     test -f '$REMOTE_TMP/web_exports/manifest.json' || exit 44
-    exec 8>'$GC_GUARD'
-    flock -w '$DEPLOY_LOCK_RELEASE_TIMEOUT_SECONDS' 8 || exit 45
-    test ! -e '$REMOTE_RETIRED' || exit 45
+    test \"\$(cat '$REMOTE_TMP/.owner' 2>/dev/null || true)\" = '$candidate_owner' || exit 58
     if [ -d '$REMOTE_PREVIOUS' ]; then
       mv -T '$REMOTE_PREVIOUS' '$REMOTE_RETIRED'
     fi
@@ -416,6 +438,8 @@ retry "switch remote web_exports directory" \
       exit 44
     fi
     flock -u 9
+    flock -u 8
+    rm -- '$REMOTE_TMP/.owner' || true
     rmdir '$REMOTE_TMP' 2>/dev/null || true
 "
 phase_done switch

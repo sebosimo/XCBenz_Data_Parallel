@@ -52,6 +52,7 @@ RELEASE_ID="${RELEASE_ID:-$(date -u +'%Y%m%dT%H%M%SZ')}-$$"
 require_env INFOMANIAK_HOST
 require_env INFOMANIAK_USER
 require_env INFOMANIAK_DATA_ROOT
+command -v timeout >/dev/null 2>&1 || fail "timeout executable not found"
 command -v "$PYTHON_BIN" >/dev/null 2>&1 || fail "Python executable not found: $PYTHON_BIN"
 
 KEY_FILE=""
@@ -89,8 +90,9 @@ SSH_OPTS=(
   -o BatchMode=yes
   -o StrictHostKeyChecking=yes
   -o "UserKnownHostsFile=$KNOWN_HOSTS_FILE"
+  -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3
 )
-RSYNC_SSH="ssh -i $KEY_FILE -p $INFOMANIAK_PORT -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS_FILE"
+RSYNC_SSH="ssh -i $KEY_FILE -p $INFOMANIAK_PORT -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS_FILE -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
 
 REMOTE_ROOT="${INFOMANIAK_DATA_ROOT%/}"
 REMOTE_CURRENT="$REMOTE_ROOT/web_exports"

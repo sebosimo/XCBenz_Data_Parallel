@@ -132,6 +132,12 @@ def merge_staging(*, include_value_tiles: bool = True) -> None:
         raise ValueError("unsafe staging location")
     for item in list(STAGING_DIR.iterdir()):
         if item.name == "value_tiles" and not include_value_tiles:
+            if on_volume:
+                # Discard only the disabled output from this attempt.
+                if item.is_symlink() or not item.is_dir():
+                    item.unlink()
+                else:
+                    shutil.rmtree(item)
             continue
         destination = WEB_DIR / item.name
         if on_volume:

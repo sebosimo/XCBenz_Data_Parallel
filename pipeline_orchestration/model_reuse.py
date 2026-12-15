@@ -178,7 +178,7 @@ def _inventory(root: Path, model: str, run: str) -> dict:
             raise ValueError(f"empty model product: {product}")
 
     # Preserve both complete SHA passes. Coarse batches amortize process IPC.
-    workers = max(1, min(4, int(os.getenv("XCBENZ_HASH_WORKERS", "4"))))
+    workers = max(1, min(4, int(os.getenv("XCBENZ_HASH_WORKERS") or "4")))
     if workers == 1 or len(candidates) < 4096:
         inventory = _hash_batch(root, candidates)
     else:

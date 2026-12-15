@@ -368,6 +368,19 @@ class ModelReuseTests(unittest.TestCase):
         self.assertIsNotNone(self.store.load("ch1", RUN, "generator-v1"))
         self.assertIsNotNone(self.store.load("ch2", RUN, "generator-v1"))
 
+    def test_disabled_tiles_discard_only_on_volume_staging(self):
+        from scripts import apply_web_retention as retention
+        staging = self.web / "web_exports_staging"
+        (staging / "value_tiles").mkdir(parents=True)
+        (staging / "value_tiles/unused").write_bytes(b"discard")
+        live = self.web / "value_tiles/retained"
+        live.parent.mkdir(exist_ok=True)
+        live.write_bytes(b"keep")
+        with mock.patch.object(retention, "WEB_DIR", self.web), mock.patch.object(retention, "STAGING_DIR", staging):
+            retention.merge_staging(include_value_tiles=False)
+        self.assertFalse(staging.exists())
+        self.assertEqual(live.read_bytes(), b"keep")
+
     def test_on_volume_merge_moves_runs_without_changing_content_or_inodes(self):
         from scripts import apply_web_retention as retention
         staging = self.web / "web_exports_staging"

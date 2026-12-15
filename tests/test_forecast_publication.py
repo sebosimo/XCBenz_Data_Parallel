@@ -19,6 +19,14 @@ with open(os.environ["TEST_CALLS"], "a") as log:
     log.write(json.dumps([command, args]) + "\n")
 if command == "ssh":
     script = args[-1]
+    if fault == "late-gc" and "ownership lost before commit" in script:
+        retired = root / ".xcbenz_retired_forecast"
+        retired.mkdir(exist_ok=True)
+        (retired / "expired").write_bytes(b"old")
+    if fault.startswith("lost-reply") and "if mkdir 'remote/_upload_tmp_test'" in script:
+        first = not (root / "_upload_tmp_test").exists()
+        subprocess.run(["/bin/sh", "-c", script], check=True)
+        sys.exit(255 if first or fault == "lost-reply-all" else 0)
     if fault == "probe" and "echo present" in script:
         sys.exit(255)
     if fault == "foreign-owner" and "ownership lost before commit" in script:
@@ -220,6 +228,36 @@ class ForecastPublicationTests(unittest.TestCase):
                 break
             time.sleep(.02)
         self.assertFalse(retired.exists())
+
+    def test_retry_after_lost_candidate_reply_resumes_own_upload(self):
+        result = self.publish("lost-reply")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("prepare remote upload directory failed on attempt 1", result.stdout)
+        self.assert_unrelated_candidate_preserved()
+
+    def test_all_lost_replies_clean_only_own_candidate(self):
+        result = self.publish("lost-reply-all")
+        self.assertEqual(result.returncode, 255, result.stdout + result.stderr)
+        self.assert_unrelated_candidate_preserved()
+
+    def test_colliding_candidate_is_never_used_or_removed(self):
+        foreign = self.remote / "_upload_tmp_test"
+        foreign.mkdir()
+        (foreign / ".owner").write_text("different-attempt")
+        result = self.publish()
+        self.assertEqual(result.returncode, 58, result.stdout + result.stderr)
+        self.assertEqual((foreign / ".owner").read_text(), "different-attempt")
+        self.assertFalse((foreign / "web_exports").exists())
+
+    def test_rotation_drains_late_retirement_before_taking_heartbeat_guard(self):
+        result = self.publish("late-gc")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.remote / ".xcbenz_retired_forecast").exists())
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        rotation = next(args[-1] for cmd, args in calls if "ownership lost before commit" in args[-1])
+        self.assertLess(rotation.index("flock -w 120 8"), rotation.index("exec 9>"))
+        preflight = next(args[-1] for cmd, args in calls if "conv=fsync" in args[-1])
+        self.assertLess(preflight.index("flock -u 8"), preflight.index("conv=fsync"))
 
     def test_manifest_probe_transport_error_never_skips_freshness(self):
         (self.current / "manifest.json").write_text('{"existing":true}')

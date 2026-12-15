@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import json
 import math
+import multiprocessing
 import os
 import re
 import shutil
@@ -1038,9 +1039,11 @@ def _generate_run(
     try:
         # Variants own disjoint paths. Wait for every child before cleanup
         # and sort records centrally so pool scheduling cannot affect revisions.
-        workers = min(len(variants), max(1, min(4, int(os.getenv("XCBENZ_TILE_WORKERS", "1")))))
+        workers = min(len(variants), max(1, min(4, int(os.getenv("XCBENZ_TILE_WORKERS") or "1"))))
         if workers > 1:
-            with ProcessPoolExecutor(max_workers=workers) as pool:
+            with ProcessPoolExecutor(
+                max_workers=workers, mp_context=multiprocessing.get_context("spawn")
+            ) as pool:
                 tasks = [pool.submit(_generate_variant, build_root, source) for source in variants]
                 for task in tasks:
                     tiles, metadata = task.result()
