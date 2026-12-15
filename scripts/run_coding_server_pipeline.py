@@ -390,6 +390,10 @@ def run_checked(
         check=False,
     )
     log_path.write_text(completed.stdout or "", encoding="utf-8")
+    if label == "deploy-data-host":
+        for line in (completed.stdout or "").splitlines():
+            if line.startswith("[publish-time] "):
+                log(line)
     if completed.returncode != 0 and not allow_failure:
         raise SystemExit(f"{label} failed with exit {completed.returncode}; see {log_path}")
     if completed.returncode != 0:
@@ -862,11 +866,14 @@ def serial_publish_steps(
     if reused_models:
         merge_reused_profiles(REPO_ROOT / "manifest.json", reused_models)
 
+    staging = ("web_exports/web_exports_staging"
+               if env.get("XCBENZ_VOLUME_STAGING", "true").lower() == "true" else "web_exports_staging")
     generate_env = dict(env)
+    generate_env.setdefault("XCBENZ_TILE_WORKERS", "4")
     generate_env.update(
         {
             "WIND_WEB_LEVELS": "10m_AGL,800m_AGL,1000m_AMSL,1500m_AMSL,2000m_AMSL,2500m_AMSL,3000m_AMSL,4000m_AMSL",
-            "WEB_EXPORT_DIR": "web_exports_staging",
+            "WEB_EXPORT_DIR": staging,
             "WEB_EXPORT_URL_PREFIX": "web_exports",
             "VALUE_TILE_GENERATE_RUNS": value_tile_run_selection(latest_ch1, latest_ch2),
             "VALUE_TILE_VALIDATE_GENERATED": "false",
@@ -880,7 +887,7 @@ def serial_publish_steps(
     if len(reused_models or {}) == 2:
         # A retry after successful local validation can reuse both models.
         # No map sources exist in this case, so do not invoke tile generation.
-        staging_root = REPO_ROOT / "web_exports_staging"
+        staging_root = REPO_ROOT / staging
         staging_root.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / "locations.json", staging_root / "locations.json")
     else:
@@ -889,7 +896,7 @@ def serial_publish_steps(
     retention_env = dict(env)
     retention_env.update(
         {
-            "WEB_EXPORT_STAGING_DIR": "web_exports_staging",
+            "WEB_EXPORT_STAGING_DIR": staging,
             "WEB_EXPORT_DIR": "web_exports",
         }
     )
@@ -1175,7 +1182,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
         jobs = [job for job in jobs if job.name.split("-", 1)[0] not in reused_models]
         log(f"model reuse: verified={','.join(sorted(reused_models)) or 'none'}, fetch_jobs={len(jobs)}")
 
-    for staging in ("map_chunks", "web_profile_chunks", "web_exports_staging"):
+    for staging in ("map_chunks", "web_profile_chunks", "web_exports_staging", "web_exports/web_exports_staging"):
         safe_rmtree(REPO_ROOT / staging)
 
     capture_attempt = uuid4().hex

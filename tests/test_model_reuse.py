@@ -368,16 +368,34 @@ class ModelReuseTests(unittest.TestCase):
         self.assertIsNotNone(self.store.load("ch1", RUN, "generator-v1"))
         self.assertIsNotNone(self.store.load("ch2", RUN, "generator-v1"))
 
+    def test_on_volume_merge_moves_runs_without_changing_content_or_inodes(self):
+        from scripts import apply_web_retention as retention
+        staging = self.web / "web_exports_staging"
+        run = Path("emagrams/icon-ch1") / RUN
+        (staging / run).mkdir(parents=True)
+        (staging / run / "file").write_bytes(b"kept")
+        inode = (staging / run).stat().st_ino
+        with mock.patch.object(retention, "WEB_DIR", self.web), mock.patch.object(retention, "STAGING_DIR", staging):
+            retention.merge_staging()
+            self.assertEqual((self.web / run).stat().st_ino, inode)
+            self.assertFalse(staging.exists())
+            (staging / run).mkdir(parents=True)
+            (staging / run / "second").write_bytes(b"added")
+            retention.merge_staging()
+        self.assertEqual((self.web / run / "file").read_bytes(), b"kept")
+        self.assertEqual((self.web / run / "second").read_bytes(), b"added")
+
     def test_parallel_inventory_hashing_matches_serial_and_detects_corruption(self):
-        # Write >= 40 files to exercise the ThreadPoolExecutor path in _inventory
+        # Exceed the process pool threshold and compare a second, serial pass.
         tile_dir = self.web / "value_tiles/v1/icon-ch2" / RUN
         tile_dir.mkdir(parents=True, exist_ok=True)
-        for idx in range(40):
+        for idx in range(4100):
             (tile_dir / f"tile_{idx:03d}.xvt").write_bytes(f"tile-payload-{idx}".encode())
         self.record()
-        receipt = self.store.load("ch2", RUN, "generator-v1")
+        with mock.patch.dict(os.environ, XCBENZ_HASH_WORKERS="1"):
+            receipt = self.store.load("ch2", RUN, "generator-v1")
         self.assertIsNotNone(receipt)
-        self.assertGreaterEqual(len(receipt["files"]), 47)
+        self.assertGreaterEqual(len(receipt["files"]), 4107)
         (tile_dir / "tile_025.xvt").write_bytes(b"tampered")
         self.assertIsNone(self.store.load("ch2", RUN, "generator-v1"))
 
@@ -431,7 +449,7 @@ class ModelReuseTests(unittest.TestCase):
         calls = [call.args[0] for call in checked.call_args_list]
         self.assertNotIn("generate-web-exports", calls)
         self.assertEqual(calls[-2:], ["apply-web-retention", "validate-outputs"])
-        self.assertEqual((self.root / "web_exports_staging/locations.json").read_text(), "{}")
+        self.assertEqual((self.web / "web_exports_staging/locations.json").read_text(), "{}")
 
     def test_real_retention_merges_partial_model_and_rebuilds_both_model_indexes(self):
         staging = self.root / "web_exports_staging"

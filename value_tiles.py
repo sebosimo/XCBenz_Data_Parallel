@@ -13,7 +13,7 @@ import stat
 import struct
 import uuid
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Sequence
@@ -948,6 +948,81 @@ def _variant_metadata_content(source: VariantSource, steps: list[dict[str, Any]]
     return content
 
 
+def _generate_variant(build_root: Path, source: VariantSource) -> tuple[list[dict], dict]:
+    tile_records = []
+    metadata_steps: list[dict[str, Any]] = []
+    for step in source.steps:
+        source_formats = source.source_formats or tuple(
+            channel.format for channel in source.channels
+        )
+        loaded = [
+            _load_decoded(path, source.grid, channel, source_format)
+            for path, channel, source_format in zip(
+                step.paths, source.channels, source_formats
+            )
+        ]
+        crc_values = {
+            channel.name: f"{zlib.crc32(raw) & 0xFFFFFFFF:08x}"
+            for channel, (raw, _decoded) in zip(source.channels, loaded)
+        }
+        neutral_indexes_by_tier: dict[str | None, list[int]] = {}
+        for tier_id, tile_grid in _tile_grids(source.grid):
+            neutral_tile_indexes: list[int] = []
+            for tile_y in range(tile_grid.tiles_y):
+                for tile_x in range(tile_grid.tiles_x):
+                    tile, neutral = _encode_xvt_with_neutral_state(
+                        tile_grid,
+                        tile_x,
+                        tile_y,
+                        [
+                            (channel, decoded)
+                            for channel, (_raw, decoded) in zip(source.channels, loaded)
+                        ],
+                    )
+                    if neutral:
+                        neutral_tile_indexes.append(tile_y * tile_grid.tiles_x + tile_x)
+                    path_parts = [source.product, source.variant]
+                    if tier_id is not None:
+                        path_parts.extend(("tiers", tier_id))
+                    path_parts.extend((step.label, f"t{tile_y}_{tile_x}.xvt"))
+                    logical_path = Path(*path_parts).as_posix()
+                    tile_path = build_root / logical_path
+                    if tile_y == 0 and tile_x == 0:
+                        tile_path.parent.mkdir(parents=True, exist_ok=True)
+                    tile_path.write_bytes(tile)
+                    tile_records.append(
+                        {
+                            "logical_path": logical_path,
+                            "byte_length": len(tile),
+                            "sha256": sha256_bytes(tile),
+                        }
+                    )
+            if neutral_tile_indexes:
+                neutral_indexes_by_tier[tier_id] = neutral_tile_indexes
+        metadata_step = {
+            "step": step.label,
+            "horizon": step.horizon,
+            "valid_time": step.valid_time,
+            "tile_count": source.grid.tiles_x * source.grid.tiles_y,
+            "full_grid_crc32": crc_values,
+        }
+        if neutral_indexes_by_tier.get(None):
+            metadata_step["neutral_tile_indexes"] = neutral_indexes_by_tier[None]
+        tier_neutral_indexes = {
+            tier_id: indexes
+            for tier_id, indexes in neutral_indexes_by_tier.items()
+            if tier_id is not None
+        }
+        if tier_neutral_indexes:
+            metadata_step["tier_neutral_tile_indexes"] = tier_neutral_indexes
+        metadata_steps.append(metadata_step)
+    content = _variant_metadata_content(source, metadata_steps)
+    return tile_records, {
+        "logical_path": (Path(source.product) / source.variant / "metadata.json").as_posix(),
+        "content": content,
+    }
+
+
 def _generate_run(
     web_root: Path,
     value_root: Path,
@@ -961,79 +1036,21 @@ def _generate_run(
     tile_records: list[dict[str, Any]] = []
     metadata_records: list[dict[str, Any]] = []
     try:
-        for source in variants:
-            metadata_steps: list[dict[str, Any]] = []
-            for step in source.steps:
-                source_formats = source.source_formats or tuple(
-                    channel.format for channel in source.channels
-                )
-                loaded = [
-                    _load_decoded(path, source.grid, channel, source_format)
-                    for path, channel, source_format in zip(
-                        step.paths, source.channels, source_formats
-                    )
-                ]
-                crc_values = {
-                    channel.name: f"{zlib.crc32(raw) & 0xFFFFFFFF:08x}"
-                    for channel, (raw, _decoded) in zip(source.channels, loaded)
-                }
-                neutral_indexes_by_tier: dict[str | None, list[int]] = {}
-                for tier_id, tile_grid in _tile_grids(source.grid):
-                    neutral_tile_indexes: list[int] = []
-                    for tile_y in range(tile_grid.tiles_y):
-                        for tile_x in range(tile_grid.tiles_x):
-                            tile, neutral = _encode_xvt_with_neutral_state(
-                                tile_grid,
-                                tile_x,
-                                tile_y,
-                                [
-                                    (channel, decoded)
-                                    for channel, (_raw, decoded) in zip(source.channels, loaded)
-                                ],
-                            )
-                            if neutral:
-                                neutral_tile_indexes.append(tile_y * tile_grid.tiles_x + tile_x)
-                            path_parts = [source.product, source.variant]
-                            if tier_id is not None:
-                                path_parts.extend(("tiers", tier_id))
-                            path_parts.extend((step.label, f"t{tile_y}_{tile_x}.xvt"))
-                            logical_path = Path(*path_parts).as_posix()
-                            tile_path = build_root / logical_path
-                            tile_path.parent.mkdir(parents=True, exist_ok=True)
-                            tile_path.write_bytes(tile)
-                            tile_records.append(
-                                {
-                                    "logical_path": logical_path,
-                                    "byte_length": len(tile),
-                                    "sha256": sha256_bytes(tile),
-                                }
-                            )
-                    if neutral_tile_indexes:
-                        neutral_indexes_by_tier[tier_id] = neutral_tile_indexes
-                metadata_step = {
-                    "step": step.label,
-                    "horizon": step.horizon,
-                    "valid_time": step.valid_time,
-                    "tile_count": source.grid.tiles_x * source.grid.tiles_y,
-                    "full_grid_crc32": crc_values,
-                }
-                if neutral_indexes_by_tier.get(None):
-                    metadata_step["neutral_tile_indexes"] = neutral_indexes_by_tier[None]
-                tier_neutral_indexes = {
-                    tier_id: indexes
-                    for tier_id, indexes in neutral_indexes_by_tier.items()
-                    if tier_id is not None
-                }
-                if tier_neutral_indexes:
-                    metadata_step["tier_neutral_tile_indexes"] = tier_neutral_indexes
-                metadata_steps.append(metadata_step)
-            content = _variant_metadata_content(source, metadata_steps)
-            metadata_records.append(
-                {
-                    "logical_path": (Path(source.product) / source.variant / "metadata.json").as_posix(),
-                    "content": content,
-                }
-            )
+        # Variants own disjoint paths. Wait for every child before cleanup
+        # and sort records centrally so pool scheduling cannot affect revisions.
+        workers = min(len(variants), max(1, min(4, int(os.getenv("XCBENZ_TILE_WORKERS", "1")))))
+        if workers > 1:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                tasks = [pool.submit(_generate_variant, build_root, source) for source in variants]
+                for task in tasks:
+                    tiles, metadata = task.result()
+                    tile_records.extend(tiles)
+                    metadata_records.append(metadata)
+        else:
+            for source in variants:
+                tiles, metadata = _generate_variant(build_root, source)
+                tile_records.extend(tiles)
+                metadata_records.append(metadata)
 
         tile_records.sort(key=lambda item: item["logical_path"])
         metadata_records.sort(key=lambda item: item["logical_path"])

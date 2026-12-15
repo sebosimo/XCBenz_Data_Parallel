@@ -37,6 +37,10 @@ class WeatherServerDeployTests(unittest.TestCase):
     def test_deploy_declares_shared_lease_protocol_and_retention_settings(self):
         deploy_path = ROOT / "scripts" / "deploy_data_infomaniak.sh"
         deploy_script = deploy_path.read_text(encoding="utf-8")
+        lease_path = ROOT / "scripts/publication_lease.sh"
+        self.assertIn("publication_lease.sh", deploy_script)
+        deploy_script += lease_path.read_text()
+        subprocess.run(["bash", "-n", str(lease_path)], check=True)
 
         subprocess.run(["bash", "-n", str(deploy_path)], check=True)
         for contract_field in (
@@ -90,12 +94,9 @@ class WeatherServerDeployTests(unittest.TestCase):
         self.assertIn("conv=fsync", deploy_script)
 
     def test_release_is_retried_owner_checked_and_time_bounded(self):
-        deploy_script = (
-            ROOT / "scripts" / "deploy_data_infomaniak.sh"
-        ).read_text(encoding="utf-8")
-
+        deploy_script = (ROOT / "scripts/publication_lease.sh").read_text()
         release_start = deploy_script.index("release_remote_lock()")
-        release_end = deploy_script.index("\ncleanup()", release_start)
+        release_end = deploy_script.index("\nopen_publish_transport()", release_start)
         release = deploy_script[release_start:release_end]
         self.assertIn('retry "release remote publish lease"', release)
         self.assertIn("DEPLOY_LOCK_RELEASE_TIMEOUT_SECONDS", release)
@@ -108,7 +109,7 @@ class WeatherServerDeployTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
 
         freshness_start = deploy_script.index("check_publish_freshness()")
-        freshness_end = deploy_script.index("\nrelease_remote_lock()", freshness_start)
+        freshness_end = deploy_script.index("\ncleanup_remote_upload_candidate()", freshness_start)
         freshness_check = deploy_script[freshness_start:freshness_end]
         self.assertIn("--no-owner --no-group", freshness_check)
 

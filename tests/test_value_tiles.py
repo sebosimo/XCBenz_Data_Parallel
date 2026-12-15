@@ -573,6 +573,18 @@ class ValueTileGenerationTests(unittest.TestCase):
         finally:
             shutil.rmtree(workspace, ignore_errors=True)
 
+    def test_parallel_variants_are_byte_identical_to_serial(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv("TEST_TMPDIR")) as workspace:
+            records = []
+            for workers in ("1", "4"):
+                root = Path(workspace) / workers
+                _write_complete_whole_grid(root)
+                with mock.patch.dict(os.environ, XCBENZ_TILE_WORKERS=workers):
+                    manifest = generate_value_tiles(root)
+                records.append(manifest["models"])
+                validate_value_tile_publication(root)
+            self.assertEqual(*records)
+
     def test_sampled_validation_checks_size_history_and_latest_payload(self):
         workspace = _temp_workspace()
         try:

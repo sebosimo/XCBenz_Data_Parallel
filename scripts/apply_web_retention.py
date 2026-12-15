@@ -99,6 +99,18 @@ def resolve_web_url(url: str | None) -> Path | None:
     return resolve_publication_url(WEB_DIR, url)
 
 
+def _move_staged(source: Path, target: Path) -> None:
+    """Rename whole new runs on the export volume. Merge overlapping runs as before."""
+    if source.is_symlink() or target.is_symlink():
+        raise ValueError("unexpected symlink during staging merge")
+    if target.is_dir() and source.is_dir():
+        for child in list(source.iterdir()):
+            _move_staged(child, target / child.name)
+        source.rmdir()
+    else:
+        os.replace(source, target)
+
+
 def merge_staging(*, include_value_tiles: bool = True) -> None:
     if not STAGING_DIR.exists():
         raise FileNotFoundError(f"Missing staged web exports: {STAGING_DIR}")
@@ -115,14 +127,21 @@ def merge_staging(*, include_value_tiles: bool = True) -> None:
         else {}
     )
     WEB_DIR.mkdir(parents=True, exist_ok=True)
-    for item in STAGING_DIR.iterdir():
+    on_volume = STAGING_DIR == WEB_DIR / "web_exports_staging"
+    if on_volume and (STAGING_DIR.is_symlink() or WEB_DIR.is_symlink()):
+        raise ValueError("unsafe staging location")
+    for item in list(STAGING_DIR.iterdir()):
         if item.name == "value_tiles" and not include_value_tiles:
             continue
         destination = WEB_DIR / item.name
-        if item.is_dir():
+        if on_volume:
+            _move_staged(item, destination)
+        elif item.is_dir():
             shutil.copytree(item, destination, dirs_exist_ok=True)
         else:
             shutil.copy2(item, destination)
+    if on_volume:
+        STAGING_DIR.rmdir()
     if include_value_tiles:
         merged_tile_manifest = merge_value_tile_manifests(existing_tile_manifest, staged_tile_manifest)
         if merged_tile_manifest:

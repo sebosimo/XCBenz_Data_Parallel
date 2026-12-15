@@ -86,11 +86,61 @@ def stage(current, candidate, revisions):
             print(key, flush=True)
 
 
-def preserve_w(source, target):
-    """Only content-addressed W payloads can share inodes with rollback."""
+LIVE = ("live_stations", "webcams", "radar_maps", "airspace", "fai_records",
+        "satellite_cloud_maps", "w_forecast")
+
+
+def inventory(root):
+    """One local pass. Count allocated space conservatively even for hard links."""
+    total = files = 0
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        total += os.lstat(directory).st_blocks * 512
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if directory == root and entry.name in LIVE:
+                    continue
+                if directory == root and entry.name == "web_exports_staging":
+                    raise ValueError("unfinished forecast staging directory")
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(entry.path)
+                elif stat.S_ISREG(info.st_mode) and not entry.name.endswith(".nc"):
+                    total += max(info.st_blocks * 512, info.st_size)
+                    files += 1
+                else:
+                    raise ValueError(f"unsafe or NetCDF publication file: {entry.path}")
+    return total, files
+
+
+def preserve(current, candidate, link):
+    for name in LIVE:
+        source, target = current / name, candidate / name
+        if target.is_symlink() or source.is_symlink():
+            raise ValueError("unexpected live directory symlink")
+        if target.exists():
+            shutil.rmtree(target)
+        if source.is_dir():
+            copy_live(source, target, link)
+
+
+def copy_live(source, target, link):
+    """The six retired feeds froze on 2026-10-08. Keep mutable indexes independent."""
+    from datetime import datetime, timezone
+    frozen_before = datetime(2026, 10, 9, tzinfo=timezone.utc).timestamp()
+
     def copy(src, dst):
         name = Path(src).relative_to(source).as_posix()
-        if re.fullmatch(r"ch[12]/(objects/[0-9a-f]{64}\.wvp|runs/\d{8}_\d{4}/[0-9a-f]{64}\.json)", name):
+        if name.endswith(".nc"):
+            raise ValueError("unexpected NetCDF file in retained feed")
+        if source.name == "w_forecast":
+            immutable = re.fullmatch(r"ch[12]/(objects/[0-9a-f]{64}\.wvp|runs/\d{8}_\d{4}/[0-9a-f]{64}\.json)", name)
+        else:
+            immutable = ("/" in name and Path(src).name not in
+                         {"latest.json", "manifest.json", "index.json", "current.json", "catalog.json"}
+                         and os.stat(src).st_mtime < frozen_before)
+        if link and immutable:
             try:
                 os.link(src, dst)
                 return dst
@@ -105,7 +155,9 @@ if __name__ == "__main__":
         print(base64.b64encode(json.dumps(plan(Path(sys.argv[2]))).encode()).decode())
     elif sys.argv[1] == "stage":
         stage(Path(sys.argv[2]), Path(sys.argv[3]), json.loads(base64.b64decode(sys.argv[4])))
-    elif sys.argv[1] == "wind":
-        preserve_w(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif sys.argv[1] == "preserve":
+        preserve(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4] == "true")
+    elif sys.argv[1] == "inventory":
+        print(*inventory(Path(sys.argv[2])))
     else:
         raise SystemExit("unknown operation")

@@ -20,8 +20,9 @@ retry() {
   while true; do
     if "$@"; then
       return 0
+    else
+      rc=$?
     fi
-    rc=$?
     if (( attempt >= max_attempts )); then
       log "$label failed after $attempt attempt(s)"
       return "$rc"
@@ -94,84 +95,26 @@ RSYNC_SSH="ssh -i $KEY_FILE -p $INFOMANIAK_PORT -o BatchMode=yes -o StrictHostKe
 REMOTE_ROOT="${INFOMANIAK_DATA_ROOT%/}"
 REMOTE_CURRENT="$REMOTE_ROOT/web_exports"
 REMOTE_LOCK="$REMOTE_ROOT/.xcbenz_web_exports_publish.lock"
-REMOTE_BREAK_LOCK="$REMOTE_LOCK.break"
 REMOTE_SNAPSHOT="$REMOTE_ROOT/_history_snapshot_$RELEASE_ID"
 LOCK_ID="history-hydrate-$RELEASE_ID"
-DEPLOY_LOCK_WAIT_SECONDS="${DEPLOY_LOCK_WAIT_SECONDS:-300}"
-DEPLOY_LOCK_POLL_SECONDS="${DEPLOY_LOCK_POLL_SECONDS:-5}"
-DEPLOY_LOCK_STALE_SECONDS="${DEPLOY_LOCK_STALE_SECONDS:-1800}"
-DEPLOY_LOCK_BREAK_STALE_SECONDS="${DEPLOY_LOCK_BREAK_STALE_SECONDS:-120}"
 lock_acquired=false
+source "$(dirname "$0")/publication_lease.sh"
 
 LOCAL_TMP="$(mktemp -d "${RUNNER_TEMP:-/tmp}/xcbenz-history-$RELEASE_ID.XXXXXX")"
 MANIFEST_ROOT="$LOCAL_TMP/current-manifests"
 STAGE_ROOT="$LOCAL_TMP/web_exports"
 FULL_MANIFEST_ROOT="$LOCAL_TMP/full-manifests"
 
-acquire_remote_lock() {
-  log "Acquiring remote publish lock"
-  retry "acquire remote publish lock" \
-    ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
-    set -e
-    mkdir -p '$REMOTE_ROOT'
-    deadline=\$((\$(date +%s) + $DEPLOY_LOCK_WAIT_SECONDS))
-    break_lock='$REMOTE_BREAK_LOCK'
-    while true; do
-      now=\$(date +%s)
-      if [ -d \"\$break_lock\" ]; then
-        break_mtime=\$(stat -c %Y \"\$break_lock\" 2>/dev/null || echo 0)
-        break_age=\$((now - break_mtime))
-        if [ \"\$break_mtime\" -gt 0 ] && [ \"\$break_age\" -ge '$DEPLOY_LOCK_BREAK_STALE_SECONDS' ]; then
-          rm -rf \"\$break_lock\"
-        else
-          sleep '$DEPLOY_LOCK_POLL_SECONDS'
-          continue
-        fi
-      fi
-      if mkdir '$REMOTE_LOCK' 2>/dev/null; then
-        break
-      fi
-      lock_mtime=\$(stat -c %Y '$REMOTE_LOCK' 2>/dev/null || echo 0)
-      lock_age=\$((now - lock_mtime))
-      if [ \"\$lock_mtime\" -gt 0 ] && [ \"\$lock_age\" -ge '$DEPLOY_LOCK_STALE_SECONDS' ] && mkdir \"\$break_lock\" 2>/dev/null; then
-        current_mtime=\$(stat -c %Y '$REMOTE_LOCK' 2>/dev/null || echo 0)
-        current_age=\$((\$(date +%s) - current_mtime))
-        if [ \"\$current_mtime\" -gt 0 ] && [ \"\$current_age\" -ge '$DEPLOY_LOCK_STALE_SECONDS' ]; then
-          rm -rf '$REMOTE_LOCK'
-        fi
-        rmdir \"\$break_lock\" 2>/dev/null || true
-        continue
-      fi
-      if [ \"\$now\" -ge \"\$deadline\" ]; then
-        exit 42
-      fi
-      sleep '$DEPLOY_LOCK_POLL_SECONDS'
-    done
-    printf '%s\n' '$LOCK_ID' > '$REMOTE_LOCK/owner'
-    date -u +%Y-%m-%dT%H:%M:%SZ > '$REMOTE_LOCK/created_at'
-  "
-  lock_acquired=true
-}
-
-release_remote_lock() {
-  if [[ "$lock_acquired" != "true" ]]; then
-    return
-  fi
-  ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
-    if [ -d '$REMOTE_LOCK' ] && [ \"\$(cat '$REMOTE_LOCK/owner' 2>/dev/null || true)\" = '$LOCK_ID' ]; then
-      rm -rf '$REMOTE_LOCK'
-    fi
-  " >/dev/null 2>&1 || true
-  lock_acquired=false
-}
-
+snapshot_created=false
 remove_remote_snapshot() {
-  ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "rm -rf '$REMOTE_SNAPSHOT'" >/dev/null 2>&1 || true
+  [[ "$snapshot_created" == true ]] || return 0
+  ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "rm -rf '$REMOTE_SNAPSHOT'" >/dev/null 2>&1 && snapshot_created=false || true
 }
 
 cleanup() {
-  release_remote_lock
+  release_remote_lock || log "History lease release failed"
   remove_remote_snapshot
+  close_publish_transport
   rm -rf "$LOCAL_TMP"
   if [[ "$cleanup_key" == "true" ]]; then
     rm -f "$KEY_FILE"
@@ -181,9 +124,11 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+open_publish_transport
 
 snapshot_manifest_set() {
   acquire_remote_lock
+  snapshot_created=true
   retry "snapshot production manifests" \
     ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
       set -e
@@ -205,10 +150,11 @@ snapshot_manifest_set() {
         fi
       done
     "
+  assert_remote_lease
   release_remote_lock
   mkdir -p "$MANIFEST_ROOT"
   retry "download production manifests" \
-    rsync -az --delete -e "$RSYNC_SSH" \
+    rsync -az --no-owner --no-group --delete -e "$RSYNC_SSH" \
       "$SSH_TARGET:$REMOTE_SNAPSHOT/web_exports/" "$MANIFEST_ROOT/"
   remove_remote_snapshot
 }
@@ -244,6 +190,7 @@ fi
 
 log "Local history is incomplete; creating an immutable production snapshot"
 acquire_remote_lock
+snapshot_created=true
 retry "snapshot production forecast history" \
   ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
     set -e
@@ -259,11 +206,12 @@ retry "snapshot production forecast history" \
       fi
     done
   "
+assert_remote_lease
 release_remote_lock
 
 mkdir -p "$STAGE_ROOT"
 retry "download production forecast history" \
-  rsync -az --delete -e "$RSYNC_SSH" \
+  rsync -az --no-owner --no-group --delete -e "$RSYNC_SSH" \
     "$SSH_TARGET:$REMOTE_SNAPSHOT/web_exports/" "$STAGE_ROOT/"
 remove_remote_snapshot
 

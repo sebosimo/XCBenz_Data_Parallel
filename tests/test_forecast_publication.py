@@ -84,7 +84,7 @@ class ForecastPublicationTests(unittest.TestCase):
             (self.root / name).write_text("test placeholder")
         self.calls = self.root / "calls.jsonl"
 
-    def publish(self, fault="", extra_env=None):
+    def publish(self, fault="", extra_env=None, history=False):
         # A fresh environment cannot pick up production credentials or endpoints.
         env = {
             "PATH": f"{self.bin}:{os.defpath}",
@@ -114,7 +114,8 @@ class ForecastPublicationTests(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
-            ["bash", str(SCRIPT)],
+            (["bash", str(SCRIPT.with_name("hydrate_forecast_history_infomaniak.sh")),
+              "20261215_1800", "20261215_1800"] if history else ["bash", str(SCRIPT)]),
             cwd=self.root,
             env=env,
             check=False,
@@ -176,6 +177,66 @@ class ForecastPublicationTests(unittest.TestCase):
         self.assertEqual((self.current / tile).read_bytes(), b"tile")
         self.assertEqual((self.remote / "_previous_web_exports" / tile).read_bytes(), b"x")
 
+    def test_history_rsync_failure_propagates_and_cleans_lease(self):
+        result = self.publish("upload", history=True)
+        self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        attempts = [args for command, args in calls if command == "rsync"]
+        self.assertEqual(len(attempts), 2)
+        for args in attempts:
+            self.assertIn("--no-owner", args)
+            self.assertIn("--no-group", args)
+        self.assertFalse((self.remote / ".xcbenz_web_exports_publish.lock").exists())
+        self.assertFalse(list(self.remote.glob("_history_snapshot_*")))
+
+    def test_retirement_keeps_rollback_and_old_bin_payloads_but_not_mutable_indexes(self):
+        import time
+        previous = self.remote / "_previous_web_exports"
+        previous.mkdir()
+        (previous / "expired").write_text("expired")
+        directory = Path("live_stations/history")
+        (self.current / directory).mkdir()
+        for name in ("index.json", "old.bin", "new.bin"):
+            path = self.current / directory / name
+            path.write_bytes(b"frozen")
+            if name != "new.bin":
+                os.utime(path, (100, 100))
+        (self.candidate / "live_stations").mkdir()
+        (self.candidate / "live_stations/stale").write_bytes(b"must not ship")
+        result = self.publish(extra_env={"DEPLOY_LOCK_HEARTBEAT_SECONDS": "30",
+                                         "DEPLOY_LOCK_LEASE_SECONDS": "900"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("[publish-time] switch", result.stdout)
+        self.assertTrue((previous / "old-forecast").is_file())
+        self.assertFalse((self.current / "live_stations/stale").exists())
+        for name in ("index.json", "old.bin", "new.bin"):
+            self.assertEqual((self.current / directory / name).samefile(previous / directory / name),
+                             name == "old.bin")
+        retired = self.remote / ".xcbenz_retired_forecast"
+        for _ in range(100):
+            if not retired.exists():
+                break
+            time.sleep(.02)
+        self.assertFalse(retired.exists())
+
+    def test_promotion_failure_restores_both_generations(self):
+        previous = self.remote / "_previous_web_exports"
+        previous.mkdir()
+        (previous / "still-useful").write_text("rollback")
+        result = self.publish("promote")
+        self.assertEqual(result.returncode, 44, result.stdout + result.stderr)
+        self.assertTrue((previous / "still-useful").exists())
+        self.assertTrue((self.current / "old-forecast").exists())
+
+    def test_inventory_rejects_unfinished_staging_and_netcdf_before_upload(self):
+        staging = self.candidate / "web_exports_staging"
+        staging.mkdir()
+        self.assertNotEqual(self.publish().returncode, 0)
+        staging.rmdir()
+        (self.candidate / "invalid.nc").write_text("never upload")
+        self.assertNotEqual(self.publish().returncode, 0)
+        self.assertFalse(self.calls.exists())
+
     def test_foreign_owner_blocks_commit_and_cleanup_preserves_successor_lease(self):
         result = self.publish("foreign-owner")
         self.assertEqual(result.returncode, 49, result.stdout + result.stderr)
@@ -213,6 +274,8 @@ class ForecastPublicationTests(unittest.TestCase):
         self.assertEqual(len(upload_calls), 1)
         self.assertIn("--link-dest=../../web_exports", upload_calls[0])
         self.assertIn("--whole-file", upload_calls[0])
+        for subtree in self.subtrees:
+            self.assertIn(f"--exclude=/{subtree}/", upload_calls[0])
         self.assertIn("--no-owner", upload_calls[0])
         self.assertIn("--no-group", upload_calls[0])
 

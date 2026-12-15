@@ -59,17 +59,22 @@ command -v timeout >/dev/null 2>&1 || fail "timeout executable not found"
 
 [[ -f "$WEB_EXPORT_DIR/manifest.json" ]] || fail "missing $WEB_EXPORT_DIR/manifest.json"
 
-nc_count="$(find "$WEB_EXPORT_DIR" -name '*.nc' -type f | wc -l | tr -d ' ')"
-if [[ "$nc_count" != "0" ]]; then
-  fail "$WEB_EXPORT_DIR contains $nc_count NetCDF file(s)"
-fi
+phase_start=$SECONDS
+phase_done() {
+  printf '[publish-time] %s %ds\n' "$1" "$((SECONDS-phase_start))"
+  phase_start=$SECONDS
+}
+
+STAGE_HELPER="$(dirname "$0")/stage_immutable.py"
+inventory="$("$PYTHON_BIN" "$STAGE_HELPER" inventory "$WEB_EXPORT_DIR")"
+read -r local_bytes local_inodes <<< "$inventory"
+phase_done inventory
 
 KEY_FILE=""
 cleanup_key=false
 KNOWN_HOSTS_FILE=""
 cleanup_known_hosts=false
 lock_acquired=false
-lease_heartbeat_pid=""
 if [[ -n "${INFOMANIAK_SSH_KEY_PATH:-}" ]]; then
   KEY_FILE="$INFOMANIAK_SSH_KEY_PATH"
 elif [[ -n "${INFOMANIAK_SSH_KEY:-}" ]]; then
@@ -114,205 +119,12 @@ REMOTE_ROOT="${INFOMANIAK_DATA_ROOT%/}"
 REMOTE_TMP="$REMOTE_ROOT/_upload_tmp_$RELEASE_ID"
 REMOTE_CURRENT="$REMOTE_ROOT/web_exports"
 REMOTE_PREVIOUS="$REMOTE_ROOT/_previous_web_exports"
+REMOTE_RETIRED="$REMOTE_ROOT/.xcbenz_retired_forecast"
+GC_GUARD="$REMOTE_ROOT/.xcbenz_retired_forecast.guard"
 REMOTE_LOCK="$REMOTE_ROOT/.xcbenz_web_exports_publish.lock"
-REMOTE_LOCK_GUARD="$REMOTE_LOCK.guard"
 CURRENT_MANIFEST_DIR="${RUNNER_TEMP:-/tmp}/xcbenz_current_manifests_${RELEASE_ID}"
 LOCK_ID="${LOCK_ID:-forecast-$RELEASE_ID-$$}"
-DEPLOY_LOCK_WAIT_SECONDS="${DEPLOY_LOCK_WAIT_SECONDS:-300}"
-DEPLOY_LOCK_POLL_SECONDS="${DEPLOY_LOCK_POLL_SECONDS:-5}"
-DEPLOY_LOCK_LEASE_SECONDS="${DEPLOY_LOCK_LEASE_SECONDS:-900}"
-DEPLOY_LOCK_HEARTBEAT_SECONDS="${DEPLOY_LOCK_HEARTBEAT_SECONDS:-30}"
-DEPLOY_LOCK_RECOVERY_GRACE_SECONDS="${DEPLOY_LOCK_RECOVERY_GRACE_SECONDS:-60}"
-DEPLOY_LOCK_RELEASE_TIMEOUT_SECONDS="${DEPLOY_LOCK_RELEASE_TIMEOUT_SECONDS:-30}"
-DEPLOY_LOCK_RECOVERY_ENABLED="${DEPLOY_LOCK_RECOVERY_ENABLED:-true}"
-# Keep abandoned candidates for no more than four days in normal operation:
-# six hours before quarantine plus 90 hours in quarantine. The initial grace
-# exceeds the expected duration of an active fallback workflow.
-DEPLOY_CANDIDATE_QUARANTINE_AFTER_SECONDS="${DEPLOY_CANDIDATE_QUARANTINE_AFTER_SECONDS:-21600}"
-DEPLOY_CANDIDATE_DELETE_AFTER_SECONDS="${DEPLOY_CANDIDATE_DELETE_AFTER_SECONDS:-324000}"
-DEPLOY_CAPACITY_PROBE_MAX_BYTES="${DEPLOY_CAPACITY_PROBE_MAX_BYTES:-16777216}"
-DEPLOY_ACCOUNT_QUOTA_BYTES="${DEPLOY_ACCOUNT_QUOTA_BYTES:-0}"
-DEPLOY_ACCOUNT_QUOTA_RESERVE_BYTES="${DEPLOY_ACCOUNT_QUOTA_RESERVE_BYTES:-5368709120}"
-DEPLOY_RSYNC_LINK_DEST="${DEPLOY_RSYNC_LINK_DEST:-true}"
-DEPLOY_ACCOUNT_QUOTA_USAGE_ROOT="${DEPLOY_ACCOUNT_QUOTA_USAGE_ROOT:-.}"
-DEPLOY_LOCK_PROTOCOL_VERSION=1
-REMOTE_QUARANTINE_ROOT="$REMOTE_ROOT/.xcbenz_web_exports_publish.quarantine"
-REMOTE_CANDIDATE_QUARANTINE_ROOT="$REMOTE_ROOT/.xcbenz_upload_candidate.quarantine"
-
-for numeric_setting in \
-  "$DEPLOY_LOCK_WAIT_SECONDS" \
-  "$DEPLOY_LOCK_POLL_SECONDS" \
-  "$DEPLOY_LOCK_LEASE_SECONDS" \
-  "$DEPLOY_LOCK_HEARTBEAT_SECONDS" \
-  "$DEPLOY_LOCK_RECOVERY_GRACE_SECONDS" \
-  "$DEPLOY_LOCK_RELEASE_TIMEOUT_SECONDS" \
-  "$DEPLOY_CANDIDATE_QUARANTINE_AFTER_SECONDS" \
-  "$DEPLOY_CANDIDATE_DELETE_AFTER_SECONDS" \
-  "$DEPLOY_CAPACITY_PROBE_MAX_BYTES" \
-  "$DEPLOY_ACCOUNT_QUOTA_RESERVE_BYTES"; do
-  [[ "$numeric_setting" =~ ^[0-9]+$ ]] || fail "publish lock timings must be integers"
-  (( numeric_setting > 0 )) || fail "publish lock timings must be positive"
-done
-[[ "$DEPLOY_ACCOUNT_QUOTA_BYTES" =~ ^[0-9]+$ ]] \
-  || fail "DEPLOY_ACCOUNT_QUOTA_BYTES must be a non-negative integer"
-if (( DEPLOY_LOCK_HEARTBEAT_SECONDS * 2 >= DEPLOY_LOCK_LEASE_SECONDS )); then
-  fail "publish lock lease must exceed two heartbeat intervals"
-fi
-if (( DEPLOY_LOCK_RELEASE_TIMEOUT_SECONDS >= DEPLOY_LOCK_LEASE_SECONDS )); then
-  fail "publish lock release timeout must be shorter than the lease"
-fi
-if (( DEPLOY_CANDIDATE_DELETE_AFTER_SECONDS <= DEPLOY_CANDIDATE_QUARANTINE_AFTER_SECONDS )); then
-  fail "candidate delete retention must exceed quarantine retention"
-fi
-
-acquire_remote_lock() {
-  log "Acquiring remote publish lock $REMOTE_LOCK"
-  retry "acquire remote publish lock" \
-    ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
-    set -eu
-    command -v flock >/dev/null 2>&1 || { echo 'Remote host requires flock for publish fencing' >&2; exit 57; }
-    mkdir -p '$REMOTE_ROOT'
-    exec 9>'$REMOTE_LOCK_GUARD'
-    acquired_here=0
-    metadata_ready=0
-    cleanup_partial_lease() {
-      if [ \"\$acquired_here\" -eq 1 ] && [ \"\$metadata_ready\" -eq 0 ]; then
-        partial_owner=\$(cat '$REMOTE_LOCK/owner' 2>/dev/null || true)
-        if [ -z \"\$partial_owner\" ] || [ \"\$partial_owner\" = '$LOCK_ID' ]; then
-          rm -rf '$REMOTE_LOCK'
-        fi
-      fi
-    }
-    trap cleanup_partial_lease 0
-    trap 'cleanup_partial_lease; exit 51' HUP INT TERM
-    deadline=\$((\$(date +%s) + $DEPLOY_LOCK_WAIT_SECONDS))
-    while true; do
-      now=\$(date +%s)
-      flock -w '$DEPLOY_LOCK_RELEASE_TIMEOUT_SECONDS' 9 || { echo 'Timed out waiting for publish mutation guard' >&2; exit 52; }
-      if mkdir '$REMOTE_LOCK' 2>/dev/null; then
-        acquired_here=1
-        break
-      fi
-
-      protocol=\$(cat '$REMOTE_LOCK/protocol_version' 2>/dev/null || true)
-      observed_owner=\$(cat '$REMOTE_LOCK/owner' 2>/dev/null || true)
-      heartbeat=\$(cat '$REMOTE_LOCK/heartbeat_at' 2>/dev/null || true)
-      lease=\$(cat '$REMOTE_LOCK/lease_seconds' 2>/dev/null || true)
-      expired=0
-      if [ '$DEPLOY_LOCK_RECOVERY_ENABLED' = 'true' ] && [ \"\$protocol\" = '$DEPLOY_LOCK_PROTOCOL_VERSION' ]; then
-        case \"\$heartbeat\" in ''|*[!0-9]*) ;; *)
-          case \"\$lease\" in ''|*[!0-9]*) ;; *)
-            if [ \"\$now\" -gt \$((heartbeat + lease + $DEPLOY_LOCK_RECOVERY_GRACE_SECONDS)) ]; then
-              expired=1
-            fi
-          esac
-        esac
-      fi
-
-      if [ \"\$expired\" -eq 1 ]; then
-        previous_owner=\$(cat '$REMOTE_LOCK/owner' 2>/dev/null || true)
-        current_protocol=\$(cat '$REMOTE_LOCK/protocol_version' 2>/dev/null || true)
-        current_heartbeat=\$(cat '$REMOTE_LOCK/heartbeat_at' 2>/dev/null || true)
-        current_lease=\$(cat '$REMOTE_LOCK/lease_seconds' 2>/dev/null || true)
-        current_now=\$(date +%s)
-        still_expired=0
-        if [ \"\$current_protocol\" = '$DEPLOY_LOCK_PROTOCOL_VERSION' ]; then
-          case \"\$current_heartbeat\" in ''|*[!0-9]*) ;; *)
-            case \"\$current_lease\" in ''|*[!0-9]*) ;; *)
-              if [ \"\$previous_owner\" = \"\$observed_owner\" ] && [ \"\$current_now\" -gt \$((current_heartbeat + current_lease + $DEPLOY_LOCK_RECOVERY_GRACE_SECONDS)) ]; then
-                still_expired=1
-              fi
-            esac
-          esac
-        fi
-        if [ \"\$still_expired\" -eq 1 ]; then
-          mkdir -p '$REMOTE_QUARANTINE_ROOT'
-          quarantine_path='$REMOTE_QUARANTINE_ROOT'/\$(date -u +%Y%m%dT%H%M%SZ)-\$\$
-          if mv '$REMOTE_LOCK' \"\$quarantine_path\" 2>/dev/null; then
-            echo \"Quarantined expired publish lease owner=\$previous_owner path=\$quarantine_path\" >&2
-          fi
-        fi
-        flock -u 9
-        continue
-      fi
-
-      if [ \"\$now\" -ge \"\$deadline\" ]; then
-        flock -u 9
-        echo 'Timed out waiting for $REMOTE_LOCK' >&2
-        exit 42
-      fi
-      flock -u 9
-      sleep '$DEPLOY_LOCK_POLL_SECONDS'
-    done
-    printf '%s\n' '$LOCK_ID' > '$REMOTE_LOCK/owner'
-    printf '%s\n' '$DEPLOY_LOCK_PROTOCOL_VERSION' > '$REMOTE_LOCK/protocol_version'
-    printf '%s\n' 'forecast' > '$REMOTE_LOCK/publisher'
-    printf '%s\n' '$(hostname)' > '$REMOTE_LOCK/host'
-    printf '%s\n' '$$' > '$REMOTE_LOCK/pid'
-    printf '%s\n' '$DEPLOY_LOCK_LEASE_SECONDS' > '$REMOTE_LOCK/lease_seconds'
-    acquired_at=\$(date +%s)
-    printf '%s\n' \"\$acquired_at\" > '$REMOTE_LOCK/acquired_at_epoch'
-    date -u +%Y-%m-%dT%H:%M:%SZ > '$REMOTE_LOCK/acquired_at'
-    printf '%s\n' \"\$acquired_at\" > '$REMOTE_LOCK/heartbeat_at'
-    touch '$REMOTE_LOCK'
-    metadata_ready=1
-    flock -u 9
-    trap - 0 HUP INT TERM
-  "
-  lock_acquired=true
-  start_lease_heartbeat
-}
-
-refresh_remote_lease() {
-  timeout --signal=TERM "${DEPLOY_LOCK_RELEASE_TIMEOUT_SECONDS}s" \
-    ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
-      set -eu
-      command -v flock >/dev/null 2>&1 || { echo 'Remote host requires flock for publish fencing' >&2; exit 57; }
-      exec 9>'$REMOTE_LOCK_GUARD'
-      flock -w '$DEPLOY_LOCK_RELEASE_TIMEOUT_SECONDS' 9 || { echo 'Timed out waiting for publish mutation guard' >&2; exit 52; }
-      cd '$REMOTE_LOCK' 2>/dev/null || { echo 'Remote publish lease ownership lost' >&2; exit 49; }
-      actual_owner=\$(cat owner 2>/dev/null || true)
-      protocol=\$(cat protocol_version 2>/dev/null || true)
-      if [ \"\$actual_owner\" != '$LOCK_ID' ] || [ \"\$protocol\" != '$DEPLOY_LOCK_PROTOCOL_VERSION' ]; then
-        echo 'Remote publish lease ownership lost' >&2
-        exit 49
-      fi
-      now=\$(date +%s)
-      printf '%s\n' \"\$now\" > heartbeat_at.next
-      mv heartbeat_at.next heartbeat_at
-      touch .
-      flock -u 9
-    "
-}
-
-lease_heartbeat_loop() {
-  while sleep "$DEPLOY_LOCK_HEARTBEAT_SECONDS"; do
-    if ! refresh_remote_lease; then
-      log "remote publish lease heartbeat failed"
-      return 1
-    fi
-  done
-}
-
-start_lease_heartbeat() {
-  lease_heartbeat_loop &
-  lease_heartbeat_pid=$!
-}
-
-stop_lease_heartbeat() {
-  if [[ -n "$lease_heartbeat_pid" ]]; then
-    kill "$lease_heartbeat_pid" >/dev/null 2>&1 || true
-    wait "$lease_heartbeat_pid" >/dev/null 2>&1 || true
-    lease_heartbeat_pid=""
-  fi
-}
-
-assert_remote_lease() {
-  if [[ -z "$lease_heartbeat_pid" ]] || ! kill -0 "$lease_heartbeat_pid" >/dev/null 2>&1; then
-    fail "remote publish lease heartbeat is not running"
-  fi
-  retry "verify remote publish lease" refresh_remote_lease
-}
+source "$(dirname "$0")/publication_lease.sh"
 
 maintain_remote_candidates() {
   retry "maintain abandoned remote upload candidates" \
@@ -353,12 +165,6 @@ maintain_remote_candidates() {
 }
 
 preflight_remote_capacity() {
-  local local_kib
-  local local_bytes
-  local local_inodes
-  local_kib="$(du -sk "$WEB_EXPORT_DIR" | awk '{print $1}')"
-  local_bytes="$((local_kib * 1024))"
-  local_inodes="$(find "$WEB_EXPORT_DIR" -type f | wc -l | tr -d ' ')"
   log "Preflighting remote capacity for ${local_bytes} bytes and ${local_inodes} files"
   if (( DEPLOY_ACCOUNT_QUOTA_BYTES == 0 )); then
     log "Account quota ceiling is not configured; relying on the allocation probe"
@@ -367,6 +173,13 @@ preflight_remote_capacity() {
     ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
       set -eu
       mkdir -p '$REMOTE_ROOT'
+      # Bound retired storage to one generation. Finish interrupted cleanup
+      # before accounting for free space, without touching either rollback slot.
+      exec 8>'$GC_GUARD'
+      flock -w 120 8
+      if [ -d '$REMOTE_RETIRED' ]; then
+        nice -n 19 rm -r -- '$REMOTE_RETIRED'
+      fi
       probe='$REMOTE_ROOT/.xcbenz_capacity_probe_$RELEASE_ID'
       cleanup_probe() { rm -f \"\$probe\"; }
       trap cleanup_probe 0 HUP INT TERM
@@ -376,12 +189,14 @@ preflight_remote_capacity() {
       rm -f \"\$probe\"
       trap - 0 HUP INT TERM
       if [ '$DEPLOY_ACCOUNT_QUOTA_BYTES' -gt 0 ]; then
-        usage_kib=\$(du -sxk '$DEPLOY_ACCOUNT_QUOTA_USAGE_ROOT' | awk '{print \$1}')
+        usage=\$(du -sxk '$DEPLOY_ACCOUNT_QUOTA_USAGE_ROOT')
+        usage_kib=\$(printf '%s' \"\$usage\" | awk '{print \$1}')
         usage_bytes=\$((usage_kib * 1024))
         live_kib=0
         for subtree in live_stations webcams radar_maps airspace fai_records satellite_cloud_maps w_forecast; do
           if [ -d '$REMOTE_CURRENT'/\"\$subtree\" ]; then
-            subtree_kib=\$(du -sk '$REMOTE_CURRENT'/\"\$subtree\" | awk '{print \$1}')
+            subtree_usage=\$(du -sk '$REMOTE_CURRENT'/\"\$subtree\")
+            subtree_kib=\$(printf '%s' \"\$subtree_usage\" | awk '{print \$1}')
             live_kib=\$((live_kib + subtree_kib))
           fi
         done
@@ -427,28 +242,6 @@ check_publish_freshness() {
   fi
 }
 
-release_remote_lock() {
-  if [[ "$lock_acquired" != "true" ]]; then
-    return
-  fi
-
-  stop_lease_heartbeat
-  retry "release remote publish lease" \
-    timeout --signal=TERM "${DEPLOY_LOCK_RELEASE_TIMEOUT_SECONDS}s" \
-    ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
-      set -eu
-      command -v flock >/dev/null 2>&1 || { echo 'Remote host requires flock for publish fencing' >&2; exit 57; }
-      exec 9>'$REMOTE_LOCK_GUARD'
-      flock -w '$DEPLOY_LOCK_RELEASE_TIMEOUT_SECONDS' 9 || { echo 'Timed out waiting for publish mutation guard' >&2; exit 52; }
-      actual_owner=\$(cat '$REMOTE_LOCK/owner' 2>/dev/null || true)
-      if [ -d '$REMOTE_LOCK' ] && [ \"\$actual_owner\" = '$LOCK_ID' ]; then
-        rm -rf '$REMOTE_LOCK'
-      fi
-      flock -u 9
-    "
-  lock_acquired=false
-}
-
 cleanup_remote_upload_candidate() {
   retry "remove failed remote upload candidate" \
     timeout --signal=TERM "${DEPLOY_LOCK_RELEASE_TIMEOUT_SECONDS}s" \
@@ -468,7 +261,7 @@ cleanup() {
   if [[ "$lock_acquired" == "true" ]]; then
     release_remote_lock || log "remote publish lease release failed during cleanup"
   fi
-  if (( exit_code != 0 )); then
+  if (( exit_code != 0 )) && [[ "$candidate_owned" == true ]]; then
     cleanup_remote_upload_candidate \
       || log "failed remote upload candidate cleanup will be handled by retention maintenance"
   fi
@@ -479,15 +272,20 @@ cleanup() {
   if [[ "$cleanup_known_hosts" == "true" ]]; then
     rm -f "$KNOWN_HOSTS_FILE"
   fi
+  close_publish_transport
   return "$exit_code"
 }
+candidate_owned=false
 trap cleanup EXIT
+open_publish_transport
 
 preflight_remote_capacity
+phase_done capacity
 
 log "Preparing remote upload directory $REMOTE_TMP"
 retry "prepare remote upload directory" \
-  ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "mkdir -p '$REMOTE_TMP/web_exports'"
+  ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "mkdir '$REMOTE_TMP' && mkdir '$REMOTE_TMP/web_exports'"
+candidate_owned=true
 
 if [[ -f "deploy/infomaniak-data.htaccess" ]]; then
   log "Uploading data host .htaccess"
@@ -495,13 +293,18 @@ if [[ -f "deploy/infomaniak-data.htaccess" ]]; then
     rsync -az -e "$RSYNC_SSH" "deploy/infomaniak-data.htaccess" "$SSH_TARGET:$REMOTE_ROOT/.htaccess"
 fi
 
-STAGE_HELPER="$(dirname "$0")/stage_immutable.py"
+phase_done setup
 UPLOAD_RSYNC_ARGS=(
   -az
   --whole-file
   --no-owner
   --no-group
   --delete
+  --exclude=/web_exports_staging/
+  --exclude='*.nc'
+  --exclude=/live_stations/ --exclude=/webcams/ --exclude=/radar_maps/
+  --exclude=/airspace/ --exclude=/fai_records/ --exclude=/satellite_cloud_maps/
+  --exclude=/w_forecast/
   --skip-compress=br/gz/tgz/zip/z/rpm/deb/iso/bz2/tbz/xz/txz/zst/7z/xvt/png/jpg/jpeg/webp/gif/mp4/webm
 )
 if [[ "$DEPLOY_RSYNC_LINK_DEST" == "true" ]]; then
@@ -517,7 +320,6 @@ fi
 # directories on both sides of rsync, including retries with --delete.
 if [[ "$DEPLOY_RSYNC_LINK_DEST" == true && "${DEPLOY_REUSE_REVISIONS:-true}" == true &&
       "${PRECOMPRESS_VALUE_TILES:-false}" == false && -f "$WEB_EXPORT_DIR/value_tiles/v1/manifest.json" ]]; then
-  stage_started=$SECONDS
   plan="$("$PYTHON_BIN" "$STAGE_HELPER" plan "$WEB_EXPORT_DIR")"
   linked="$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" \
     "python3 - stage '$REMOTE_CURRENT' '$REMOTE_TMP/web_exports' '$plan'" < "$STAGE_HELPER")"
@@ -527,18 +329,21 @@ if [[ "$DEPLOY_RSYNC_LINK_DEST" == true && "${DEPLOY_REUSE_REVISIONS:-true}" == 
     log "Reused immutable revision $directory"
     UPLOAD_RSYNC_ARGS+=("--exclude=/$directory/")
   done <<< "$linked"
-  log "Immutable revision staging took $((SECONDS - stage_started))s"
 fi
+phase_done stage
 
 log "Uploading $WEB_EXPORT_DIR to $REMOTE_TMP/web_exports"
 retry "upload $WEB_EXPORT_DIR" \
   rsync "${UPLOAD_RSYNC_ARGS[@]}" -e "$RSYNC_SSH" "$WEB_EXPORT_DIR/" "$SSH_TARGET:$REMOTE_TMP/web_exports/"
 
+phase_done upload
 acquire_remote_lock
+phase_done lock
 assert_remote_lease
 maintain_remote_candidates
 assert_remote_lease
 check_publish_freshness
+phase_done freshness
 
 log "Preserving live-owned folders in forecast upload"
 preserve_live() {
@@ -546,20 +351,11 @@ preserve_live() {
   set -e
   current='$REMOTE_CURRENT'
   target='$REMOTE_TMP/web_exports'
-  mkdir -p \"\$target\"
-  for subtree in live_stations webcams radar_maps airspace fai_records satellite_cloud_maps w_forecast; do
-    if [ -d \"\$current/\$subtree\" ]; then
-      rm -rf \"\$target/\$subtree\"
-      if [ \"\$subtree\" = w_forecast ] && [ '$DEPLOY_RSYNC_LINK_DEST' = true ]; then
-        python3 - wind \"\$current/\$subtree\" \"\$target/\$subtree\"
-      else
-        cp -a \"\$current/\$subtree\" \"\$target/\$subtree\"
-      fi
-    fi
-  done
+  python3 - preserve \"\$current\" \"\$target\" '$DEPLOY_RSYNC_LINK_DEST'
 " < "$STAGE_HELPER"
 }
 retry "preserve live-owned folders" preserve_live
+phase_done preserve
 
 log "Switching remote web_exports directory"
 assert_remote_lease
@@ -582,24 +378,40 @@ retry "switch remote web_exports directory" \
       mv heartbeat_at.next heartbeat_at
       touch .
     )
-    flock -u 9
-    mkdir -p '$REMOTE_ROOT'
-    rm -rf '$REMOTE_PREVIOUS'
-    if [ -d '$REMOTE_CURRENT' ]; then
-      mv '$REMOTE_CURRENT' '$REMOTE_PREVIOUS'
+    # Fence the entire rotation. A lost SSH reply must never rotate a
+    # second time after the candidate has already been consumed.
+    test -f '$REMOTE_TMP/web_exports/manifest.json' || exit 44
+    exec 8>'$GC_GUARD'
+    flock -w '$DEPLOY_LOCK_RELEASE_TIMEOUT_SECONDS' 8 || exit 45
+    test ! -e '$REMOTE_RETIRED' || exit 45
+    if [ -d '$REMOTE_PREVIOUS' ]; then
+      mv -T '$REMOTE_PREVIOUS' '$REMOTE_RETIRED'
     fi
-    if ! mv '$REMOTE_TMP/web_exports' '$REMOTE_CURRENT'; then
-      # Rollback is atomic to the last complete public tree.
-      if [ -d '$REMOTE_PREVIOUS' ]; then
-        mv '$REMOTE_PREVIOUS' '$REMOTE_CURRENT'
-      fi
+    if [ -d '$REMOTE_CURRENT' ] && ! mv '$REMOTE_CURRENT' '$REMOTE_PREVIOUS'; then
+      if [ -d '$REMOTE_RETIRED' ]; then mv '$REMOTE_RETIRED' '$REMOTE_PREVIOUS'; fi
       exit 44
     fi
-  rmdir '$REMOTE_TMP' 2>/dev/null || true
-  find '$REMOTE_CURRENT' -name '*.nc' -type f -print -quit | grep -q . && exit 20 || true
-    find '$REMOTE_CURRENT' -maxdepth 2 -type f | wc -l
+    if ! mv '$REMOTE_TMP/web_exports' '$REMOTE_CURRENT'; then
+      # Restore both the public tree and the preceding rollback generation.
+      if [ -d '$REMOTE_PREVIOUS' ]; then mv '$REMOTE_PREVIOUS' '$REMOTE_CURRENT'; fi
+      if [ -d '$REMOTE_RETIRED' ]; then mv '$REMOTE_RETIRED' '$REMOTE_PREVIOUS'; fi
+      exit 44
+    fi
+    flock -u 9
+    rmdir '$REMOTE_TMP' 2>/dev/null || true
 "
+phase_done switch
 assert_remote_lease
 release_remote_lock
+phase_done release
+
+# The new rollback tree stays intact. Only retire its predecessor, outside
+# the publication lease, with no inherited streams keeping SSH alive.
+ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
+  if [ -d '$REMOTE_RETIRED' ]; then
+    nohup nice -n 19 flock -n '$GC_GUARD' rm -r -- '$REMOTE_RETIRED' </dev/null >/dev/null 2>&1 &
+  fi
+" || log "Retired generation cleanup deferred to next preflight"
+phase_done cleanup
 
 log "Published $WEB_EXPORT_DIR to $DATA_HOST_BASE_URL/web_exports/"

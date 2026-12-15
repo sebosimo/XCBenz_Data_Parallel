@@ -11,12 +11,14 @@ import errno
 import hashlib
 import importlib.metadata
 import json
+import multiprocessing
 import os
 import re
 import stat
 import sys
 import tempfile
 from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 PRODUCT_ROOTS = (
@@ -119,7 +121,7 @@ def _validate_model_run(model: str, run: str) -> None:
 
 def _hash_inventory_entry(path: Path, root: Path) -> tuple[str, list]:
     before = os.lstat(path)
-    if stat.S_ISLNK(before.st_mode):
+    if not stat.S_ISREG(before.st_mode):
         raise ValueError("model reuse does not accept symlinks")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -142,10 +144,14 @@ def _hash_inventory_entry(path: Path, root: Path) -> tuple[str, list]:
     return path.relative_to(root).as_posix(), [before.st_size, digest.hexdigest()]
 
 
+def _hash_batch(root: Path, keys: list[str]) -> dict:
+    return dict(_hash_inventory_entry(root / name, root) for name in keys)
+
+
 def _inventory(root: Path, model: str, run: str) -> dict:
     _validate_model_run(model, run)
     resolved_root = root.resolve()
-    candidates: list[Path] = []
+    candidates: list[str] = []
     for product in PRODUCT_ROOTS:
         directory = root / product / f"icon-{model}" / run
         if not directory.exists():
@@ -155,19 +161,35 @@ def _inventory(root: Path, model: str, run: str) -> dict:
         if directory.is_symlink() or not directory.resolve().is_relative_to(resolved_root):
             raise ValueError("model reuse directory escapes export root")
         files = 0
-        for path in sorted(directory.rglob("*")):
-            if path.is_symlink():
-                raise ValueError("model reuse does not accept symlinks")
-            if not path.is_file():
-                continue
-            candidates.append(path)
-            files += 1
-            if len(candidates) > MAX_FILES:
-                raise ValueError("model reuse inventory exceeds its file budget")
+        pending = [directory]
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        raise ValueError("model reuse does not accept symlinks or special files")
+                    candidates.append(Path(entry.path).relative_to(root).as_posix())
+                    files += 1
+                    if len(candidates) > MAX_FILES:
+                        raise ValueError("model reuse inventory exceeds its file budget")
         if not files and product in REQUIRED_ROOTS:
             raise ValueError(f"empty model product: {product}")
 
-    inventory = dict(_hash_inventory_entry(path, root) for path in candidates)
+    # Preserve both complete SHA passes. Coarse batches amortize process IPC.
+    workers = max(1, min(4, int(os.getenv("XCBENZ_HASH_WORKERS", "4"))))
+    if workers == 1 or len(candidates) < 4096:
+        inventory = _hash_batch(root, candidates)
+    else:
+        inventory = {}
+        # The runner has a resource monitor thread, so avoid forking it.
+        with ProcessPoolExecutor(max_workers=workers,
+                                 mp_context=multiprocessing.get_context("spawn")) as pool:
+            batches = [pool.submit(_hash_batch, root, candidates[i:i+1024])
+                       for i in range(0, len(candidates), 1024)]
+            for batch in batches:
+                inventory.update(batch.result())
     # Bind the receipt to the encoder's checksums, including unsampled tiles.
     for key in inventory:
         if key.startswith("value_tiles/v1/") and key.endswith("/revision.json"):

@@ -142,6 +142,23 @@ revision record, metadata and file sizes. Missing or incomplete snapshots use
 the ordinary upload. Set `DEPLOY_REUSE_REVISIONS=false` to skip this step.
 Remote freshness checks and the shared publication lease still govern the swap.
 
+History recovery uses the same lease and ignores remote Unix ownership. Both
+scripts reuse SSH connections only within one invocation. Deployments report
+`[publish-time]` durations in the runner log. Local legacy feeds never upload.
+The publisher carries forward the remote copies and links archived payloads
+from before 2026-10-09 and immutable W objects. Keep the archived feeds read-only.
+Set `DEPLOY_RSYNC_LINK_DEST=false` to use independent copies before reactivating
+any legacy writer. The previous release is retained for rollback. Its predecessor
+is removed off the critical path, with interrupted cleanup retried before the
+next quota calculation.
+
+The primary runner uses up to four processes per serial encoding and inventory
+phase. Set `XCBENZ_HASH_WORKERS=1` or `XCBENZ_TILE_WORKERS=1` to run serially.
+Both SHA-256 passes still read every file. The primary stages inside the export
+volume and renames new run directories into place before validation. Set
+`XCBENZ_VOLUME_STAGING=false` to use the previous copy-based merge. The publisher
+refuses unfinished staging directories.
+
 ## Executive summary
 
 The largest findings are:
