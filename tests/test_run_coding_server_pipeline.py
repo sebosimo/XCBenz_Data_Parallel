@@ -92,10 +92,11 @@ class RunCodingServerPipelineTests(unittest.TestCase):
         self.assertEqual(generate_env["VALUE_TILE_VALIDATE_GENERATED"], "false")
         self.assertEqual(validate_env["VALUE_TILE_FULL_VALIDATION_RUNS"], selection)
 
-    def test_daily_03z_cycle_uses_full_retained_tile_audit(self):
+    def test_explicit_full_retained_tile_audit(self):
         env = {
             "WEB_EXPORT_DATA_ROOT": "https://data.example/",
             "VALUE_TILE_FULL_VALIDATION_RUNS": "stale",
+            "VALUE_TILE_VALIDATION_MODE": "full",
         }
         with mock.patch.object(runner, "run_checked") as run_checked:
             runner.serial_publish_steps(

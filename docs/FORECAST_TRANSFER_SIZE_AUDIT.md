@@ -128,8 +128,19 @@ The base-only output contained 46,493 files and 591,654,254 bytes. The adaptive
 output contained 144,059 files and 1,186,124,460 bytes. A normal publication
 therefore adds about one minute and 43 seconds of isolated tile work, not the
 15.6 minutes measured by the deliberately exhaustive eight-run acceptance
-pass. The daily 03:00 cycle still validates all eight retained runs and remains
-the slowest case to benchmark before production activation.
+pass. At the time of this benchmark the 03:00 cycle audited all retained runs.
+
+The primary runner now reconstructs both latest grids on a new generator,
+runtime or policy fingerprint. Subsequent runs check all retained file sizes
+and matrices, decode one rotating tile per latest variant, step and tier, and
+check latest SHA-256 inventories. Full retained validation runs separately
+each week. Set `VALUE_TILE_VALIDATION_MODE=full` for an inline exhaustive
+audit. Standalone validation defaults to exhaustive coverage.
+
+The publisher stages unchanged tile revisions by hard link after checking the
+revision record, metadata and file sizes. Missing or incomplete snapshots use
+the ordinary upload. Set `DEPLOY_REUSE_REVISIONS=false` to skip this step.
+Remote freshness checks and the shared publication lease still govern the swap.
 
 ## Executive summary
 

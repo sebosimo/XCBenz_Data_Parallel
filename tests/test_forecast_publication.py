@@ -29,6 +29,10 @@ elif command == "rsync":
     source = source.removeprefix("test@fixture:")
     target = target.removeprefix("test@fixture:")
     if pathlib.Path(source).is_dir():
+        if any(a.startswith("--exclude=/value_tiles/") for a in args):
+            # Exercise real directory exclusion and --delete on a seeded candidate.
+            sys.exit(subprocess.call(["/usr/bin/rsync", "-a", "--delete",
+                     *(a for a in args if a.startswith("--exclude=")), source, target]))
         shutil.copytree(source, target, dirs_exist_ok=True)
     else:
         shutil.copy2(source, target)
@@ -136,6 +140,41 @@ class ForecastPublicationTests(unittest.TestCase):
             self.assertEqual((self.current / subtree / "marker").read_text(), subtree)
         self.assertFalse((self.remote / ".xcbenz_web_exports_publish.lock").exists())
         self.assert_unrelated_candidate_preserved()
+
+    def seed_revision(self, remote_data):
+        key = "value_tiles/v1/icon-ch1/20261215_0300/123456789abc"
+        record = {"record": {"tiles": [{"logical_path": "one.xvt", "byte_length": 4}]}}
+        for root, data in ((self.current, remote_data), (self.candidate, b"tile")):
+            directory = root / key
+            directory.mkdir(parents=True)
+            (directory / "revision.json").write_text(json.dumps(record))
+            (directory / "one.xvt").write_bytes(data)
+        entry = {"revision": "123456789abc", "revision_record": f"web_exports/{key}/revision.json"}
+        manifest = {"models": {"icon-ch1": {"runs": {"20261215_0300": entry}}}}
+        (self.candidate / "value_tiles/v1/manifest.json").write_text(json.dumps(manifest))
+        return Path(key) / "one.xvt"
+
+    @unittest.skipUnless(Path("/usr/bin/rsync").exists(), "requires local rsync")
+    def test_only_complete_revisions_and_immutable_w_objects_share_inodes(self):
+        tile = self.seed_revision(b"tile")
+        obj = Path("w_forecast/ch1/objects") / ("a" * 64 + ".wvp")
+        (self.current / obj).parent.mkdir(parents=True)
+        (self.current / obj).write_bytes(b"object")
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Reused immutable revision", result.stdout)
+        previous = self.remote / "_previous_web_exports"
+        for name in (obj, tile):
+            self.assertTrue((previous / name).samefile(self.current / name))
+        self.assertFalse((previous / "w_forecast/marker").samefile(self.current / "w_forecast/marker"))
+
+    def test_incomplete_remote_revision_falls_back_to_upload(self):
+        tile = self.seed_revision(b"x")
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("Reused immutable revision", result.stdout)
+        self.assertEqual((self.current / tile).read_bytes(), b"tile")
+        self.assertEqual((self.remote / "_previous_web_exports" / tile).read_bytes(), b"x")
 
     def test_foreign_owner_blocks_commit_and_cleanup_preserves_successor_lease(self):
         result = self.publish("foreign-owner")

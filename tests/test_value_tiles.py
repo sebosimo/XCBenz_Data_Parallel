@@ -573,6 +573,36 @@ class ValueTileGenerationTests(unittest.TestCase):
         finally:
             shutil.rmtree(workspace, ignore_errors=True)
 
+    def test_sampled_validation_checks_size_history_and_latest_payload(self):
+        workspace = _temp_workspace()
+        try:
+            root = workspace / "web_exports"
+            _write_complete_whole_grid(root)
+            _write_complete_whole_grid(root, run="20260715_0300")
+            manifest = generate_value_tiles(root)
+            def check(run="20260716_0300"):
+                return validate_value_tile_publication(
+                    root, full_runs=set(), sample_runs={("icon-ch1", run)})
+            self.assertEqual(check()["runs"], 2)
+            with self.assertRaisesRegex(ValueError, "absent"):
+                check("20260714_0300")
+            runs = manifest["models"]["icon-ch1"]["runs"]
+            def tiles(run):
+                record = root / runs[run]["revision_record"].removeprefix("web_exports/")
+                return list(record.parent.rglob("*.xvt"))
+            old = tiles("20260715_0300")[0]
+            payload = old.read_bytes()
+            old.write_bytes(payload[:-1])
+            with self.assertRaisesRegex(ValueError, "byte length"):
+                check()
+            old.write_bytes(payload)
+            for path in tiles("20260716_0300"):
+                path.write_bytes(bytes(path.stat().st_size))
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                check()
+        finally:
+            shutil.rmtree(workspace, ignore_errors=True)
+
     def test_selective_validation_deeply_checks_only_new_runs(self):
         workspace = _temp_workspace()
         try:

@@ -67,6 +67,7 @@ def stac_variable_horizons(
     timeout: int,
     page_limit: int = 100,
     max_pages: int = 10,
+    on_feature: Callable[[int, dict], None] | None = None,
 ) -> set[int]:
     """Collect every matching horizon, following STAC POST pagination safely."""
     base_payload: dict[str, Any] = {
@@ -101,6 +102,8 @@ def stac_variable_horizons(
             horizon = parse_horizon_hours(props.get("forecast:horizon"))
             if horizon is not None:
                 horizons.add(horizon)
+                if on_feature is not None:
+                    on_feature(horizon, feature)
 
         next_request = _next_request(response, base_payload)
         if next_request is None:

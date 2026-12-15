@@ -495,6 +495,7 @@ if [[ -f "deploy/infomaniak-data.htaccess" ]]; then
     rsync -az -e "$RSYNC_SSH" "deploy/infomaniak-data.htaccess" "$SSH_TARGET:$REMOTE_ROOT/.htaccess"
 fi
 
+STAGE_HELPER="$(dirname "$0")/stage_immutable.py"
 UPLOAD_RSYNC_ARGS=(
   -az
   --whole-file
@@ -512,6 +513,23 @@ if [[ "$DEPLOY_RSYNC_LINK_DEST" == "true" ]]; then
   UPLOAD_RSYNC_ARGS+=(--link-dest=../../web_exports)
 fi
 
+# Freeze complete immutable revisions before the upload. Protect those exact
+# directories on both sides of rsync, including retries with --delete.
+if [[ "$DEPLOY_RSYNC_LINK_DEST" == true && "${DEPLOY_REUSE_REVISIONS:-true}" == true &&
+      "${PRECOMPRESS_VALUE_TILES:-false}" == false && -f "$WEB_EXPORT_DIR/value_tiles/v1/manifest.json" ]]; then
+  stage_started=$SECONDS
+  plan="$("$PYTHON_BIN" "$STAGE_HELPER" plan "$WEB_EXPORT_DIR")"
+  linked="$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" \
+    "python3 - stage '$REMOTE_CURRENT' '$REMOTE_TMP/web_exports' '$plan'" < "$STAGE_HELPER")"
+  while IFS= read -r directory; do
+    [[ -n "$directory" ]] || continue
+    [[ "$directory" =~ ^value_tiles/v1/icon-ch[12]/[0-9]{8}_[0-9]{4}/[0-9a-f]{12}$ ]] || fail "invalid staged directory"
+    log "Reused immutable revision $directory"
+    UPLOAD_RSYNC_ARGS+=("--exclude=/$directory/")
+  done <<< "$linked"
+  log "Immutable revision staging took $((SECONDS - stage_started))s"
+fi
+
 log "Uploading $WEB_EXPORT_DIR to $REMOTE_TMP/web_exports"
 retry "upload $WEB_EXPORT_DIR" \
   rsync "${UPLOAD_RSYNC_ARGS[@]}" -e "$RSYNC_SSH" "$WEB_EXPORT_DIR/" "$SSH_TARGET:$REMOTE_TMP/web_exports/"
@@ -523,7 +541,7 @@ assert_remote_lease
 check_publish_freshness
 
 log "Preserving live-owned folders in forecast upload"
-retry "preserve live-owned folders" \
+preserve_live() {
   ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
   set -e
   current='$REMOTE_CURRENT'
@@ -532,10 +550,16 @@ retry "preserve live-owned folders" \
   for subtree in live_stations webcams radar_maps airspace fai_records satellite_cloud_maps w_forecast; do
     if [ -d \"\$current/\$subtree\" ]; then
       rm -rf \"\$target/\$subtree\"
-      cp -a \"\$current/\$subtree\" \"\$target/\$subtree\"
+      if [ \"\$subtree\" = w_forecast ] && [ '$DEPLOY_RSYNC_LINK_DEST' = true ]; then
+        python3 - wind \"\$current/\$subtree\" \"\$target/\$subtree\"
+      else
+        cp -a \"\$current/\$subtree\" \"\$target/\$subtree\"
+      fi
     fi
   done
-"
+" < "$STAGE_HELPER"
+}
+retry "preserve live-owned folders" preserve_live
 
 log "Switching remote web_exports directory"
 assert_remote_lease

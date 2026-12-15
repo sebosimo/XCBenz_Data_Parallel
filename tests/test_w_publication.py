@@ -204,6 +204,19 @@ class WPublicationTests(unittest.TestCase):
                     INFOMANIAK_DATA_ROOT=str(self.remote), INFOMANIAK_SSH_KEY_PATH="fixture-key",
                     INFOMANIAK_KNOWN_HOSTS_PATH="fixture-known-hosts")
 
+    def test_published_run_skips_static_discovery_and_preserves_pointer(self):
+        from types import SimpleNamespace
+        from w_forecast.runner import run
+        pointer = self.candidate()
+        args = SimpleNamespace(model="ch1", packaging="packed-v2", run="published", start=0, end=None,
+                               work_dir=self.root / "work", output=self.stage / "ch1",
+                               bbox=(0, 0, .1, .1), spacing=.05, altitudes=(1000,))
+        with patch("w_forecast.runner.Source") as source, patch("w_forecast.runner.check_space"):
+            source.return_value.published.return_value = self.reference
+            self.assertEqual(run(args), {"pointer": pointer, "unchanged": True})
+            source.return_value.static_urls.assert_not_called()
+            source.return_value.w_url.assert_not_called()
+
     def test_unchanged_pointer_verifies_https_without_upload(self):
         pointer = self.candidate()
         with patch.dict(os.environ, self.publish_env(), clear=True), patch(

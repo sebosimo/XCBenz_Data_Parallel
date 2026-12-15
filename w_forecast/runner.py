@@ -8,12 +8,16 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import resource
+from urllib.parse import urlsplit
 import subprocess
 import time
 
 import requests
 
+from pipeline_orchestration.forecast_completeness import SEARCH_URL, stac_variable_horizons
+from .publication import verified
 from .config import Config, MODELS, SECTION_ALTITUDES
 from .feed import Feed, utc
 from .geometry import decode_w, prepare
@@ -22,17 +26,14 @@ from .prefetch import downloads
 
 
 API = "https://data.geo.admin.ch/api/stac/v1"
-COLLECTION = "ch.meteoschweiz.ogd-forecasting-icon-ch1"
-
-
-def maximum_horizon(reference):
-    return 45 if reference.hour == 3 else 33
 
 
 class Source:
     def __init__(self, model="ch1"):
         self.session = requests.Session()
         self.model = MODELS[model]
+        self.catalog = {}
+        self.expected = {}
 
     def json(self, method, endpoint, **kwargs):
         response = self.session.request(method, API + endpoint, timeout=(15, 45), **kwargs)
@@ -48,27 +49,58 @@ class Source:
             assets = {a["id"]: a for a in assets}
         return {kind: assets[f"{kind}_constants_icon-{self.model.id}-eps.grib2"]["href"] for kind in ("horizontal", "vertical")}
 
+    def _catalog(self, reference):
+        """One shared paginated search per run, including duplicate candidates."""
+        matches = {}
+        def collect(hour, feature):
+            assets = list(feature["assets"].values())
+            if len(assets) != 1:
+                raise ValueError("ambiguous W source file")
+            matches.setdefault(hour, []).append(assets[0]["href"])
+
+        def post(url, payload, timeout):
+            if url.split("?")[0] != SEARCH_URL:
+                raise ValueError("unexpected STAC pagination endpoint")
+            return self.json("POST", url[len(API):], json=payload)
+
+        stac_variable_horizons(collection_id=self.model.collection, reference_datetime=utc(reference),
+                               variable="W", post_json=post, timeout=45, on_feature=collect)
+        return matches
+
+    def _identity(self, url):
+        with self.session.get(url, headers={"Range": "bytes=0-15"}, stream=True,
+                              allow_redirects=False, timeout=(15, 30)) as response:
+            digest = response.headers.get("x-amz-meta-sha256", "").lower()
+            size = re.fullmatch(r"bytes 0-15/([1-9][0-9]*)", response.headers.get("Content-Range", ""))
+            if response.status_code != 206 or not size or not re.fullmatch("[0-9a-f]{64}", digest):
+                raise ValueError("cannot verify duplicate W source")
+            return digest, int(size[1])
+
     def w_url(self, reference, horizon):
-        data = self.json("POST", "/search", json={
-            "collections": [self.model.collection], "forecast:reference_datetime": utc(reference),
-            "forecast:variable": "W", "forecast:perturbed": False,
-            "forecast:horizon": f"P{horizon // 24}DT{horizon % 24:02d}H00M00S",
-            "limit": 2,
-        })
-        features = data.get("features", [])
-        if not features:
+        if reference not in self.catalog:
+            self.catalog[reference] = self._catalog(reference)
+        urls = self.catalog[reference].get(horizon, [])
+        if not urls:
             return None
-        if len(features) != 1:
-            raise ValueError("ambiguous W asset discovery")
-        feature = features[0]
-        properties = feature["properties"]
-        if (properties["forecast:variable"] != "W" or properties["forecast:perturbed"] is not False
-                or properties["forecast:reference_datetime"] != utc(reference)):
-            raise ValueError("STAC returned a different parameter, member or reference time")
-        assets = list(feature["assets"].values())
-        if len(assets) != 1:
-            raise ValueError("ambiguous W source file")
-        return assets[0]["href"]
+        if len(urls) > 1:
+            paths = {urlsplit(url)._replace(query="", fragment="") for url in urls}
+            if len(paths) != 1 or any(p.scheme != "https" or p.netloc != "rgw.cscs.ch" for p in paths):
+                raise ValueError("ambiguous W asset discovery")
+            identities = {self._identity(url) for url in urls}
+            if len(identities) != 1:
+                raise ValueError("conflicting W source checksums")
+            self.expected[reference, horizon] = identities.pop()
+        return urls[0]
+
+    def published(self):
+        with self.session.get("https://data.xcbenz.com/web_exports/manifest.compact.json",
+                              headers={"Cache-Control": "no-cache"}, timeout=(15, 30)) as response:
+            response.raise_for_status()
+            entry = response.json()["models"]["icon-" + self.model.id]
+        tag = entry["latest_run"]
+        if not re.fullmatch(r"\d{8}_\d{4}", tag) or tag not in entry["runs"]:
+            raise ValueError("missing published forecast run")
+        return dt.datetime.strptime(tag, "%Y%m%d_%H%M").replace(tzinfo=dt.timezone.utc)
 
     def latest(self, end=None):
         now = dt.datetime.now(dt.timezone.utc)
@@ -111,6 +143,19 @@ def revision():
             "working_tree_dirty": bool(status.stdout.strip()) if status is not None else False, "implementation_sha256": digest.hexdigest()}
 
 
+def yield_to_primary():
+    """Briefly release the inherited heavy lock at a durable checkpoint."""
+    if "W_HEAVY_LOCK_FD" in os.environ:
+        fd = int(os.environ["W_HEAVY_LOCK_FD"])
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        time.sleep(0.05)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("W checkpoint saved, yielding to production", flush=True)
+            raise SystemExit(75) from None
+
+
 def run(args):
     started = time.monotonic()
     provenance = revision()
@@ -127,7 +172,12 @@ def run(args):
     with writer_lock(work / ".writer.lock"), writer_lock(output / ".writer.lock"):
         source = Source(model.id)
         try:
-            reference = source.latest(args.end) if args.run == "latest" else dt.datetime.strptime(args.run, "%Y%m%d_%H%M").replace(tzinfo=dt.timezone.utc)
+            if args.run == "published":
+                reference = source.published()
+            elif args.run == "latest":
+                reference = source.latest(args.end)
+            else:
+                reference = dt.datetime.strptime(args.run, "%Y%m%d_%H%M").replace(tzinfo=dt.timezone.utc)
             if reference.minute != 0 or reference.hour % model.cycle_hours:
                 raise ValueError("reference time does not match the model's UTC cycle")
             end = model.maximum_horizon(reference) if args.end is None else args.end
@@ -135,6 +185,14 @@ def run(args):
                 raise ValueError("horizon range is outside the selected model run")
             horizons = list(range(args.start, end + 1))
             print(f"{model.id.upper()} W {utc(reference)}, horizons {args.start} through {end}, {config.width}x{config.height}, {len(config.all_altitudes)} altitudes", flush=True)
+            if args.run == "published" and (output / "latest.json").is_file():
+                pointer, manifest, _ = verified(output, model.id, hash_objects=False)
+                if pointer["reference_time"] > utc(reference):
+                    raise ValueError("published forecast is behind the current W run")
+                if (pointer["reference_time"] == utc(reference) and manifest["config_id"] == config.key
+                        and manifest["packaging"] == packaging):
+                    print("W already complete for the published forecast", flush=True)
+                    return {"pointer": pointer, "unchanged": True}
             static_urls = source.static_urls()
             static_files, static_metadata = {}, {}
             for kind, url in static_urls.items():
@@ -165,7 +223,11 @@ def run(args):
                 url = source.w_url(reference, horizon)
                 if not url:
                     raise RuntimeError(f"W H+{horizon:03d} is not available; discovery pointer was preserved")
-                return download(url, path, session=source.session, cancelled=cancelled)
+                result = download(url, path, session=source.session, cancelled=cancelled)
+                expected = getattr(source, "expected", {}).get((reference, horizon))
+                if expected and expected != (result["sha256"], result["bytes"]):
+                    raise ValueError("W download differs from verified duplicate source")
+                return result
 
             with downloads(missing, fetch, work / "downloads", prefetch=getattr(args, "prefetch", True)) as pending_downloads:
                 for horizon in horizons:
@@ -176,6 +238,7 @@ def run(args):
                         timings.append({"horizon": horizon, "resumed": True})
                         print(f"H+{horizon:03d}: reused verified frames", flush=True)
                         continue
+                    yield_to_primary()
                     step_start = time.monotonic()
                     path = None
                     try:
@@ -232,7 +295,7 @@ def main():
     parser.add_argument("--mode", choices=("prototype_snapshot", "scheduled_forecast"), default="prototype_snapshot")
     parser.add_argument("--packaging", choices=("packed-v2", "whole-v1"), default="packed-v2")
     parser.add_argument("--prefetch", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--run", default="latest", help="latest, or YYYYMMDD_HHMM UTC")
+    parser.add_argument("--run", default="latest", help="published, latest, or YYYYMMDD_HHMM UTC")
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--end", type=int, default=None, help="default: complete selected model run")
     parser.add_argument("--work-dir", required=True, help="private static/geometry cache and temporary GRIB")

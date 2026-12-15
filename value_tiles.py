@@ -9,6 +9,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import struct
 import uuid
 import zlib
@@ -1446,12 +1447,79 @@ def _validate_variant(
     return len(steps), tile_count, validated_paths
 
 
+def _check_revision_files(root: Path, tiles: dict, metadata: set[str]) -> None:
+    """Check all retained files without reading the full payload a second time."""
+    remaining = set(tiles)
+    missing_metadata = metadata.copy()
+    prefix = len(str(root)) + 1
+    def fail(error):
+        raise error
+
+    for directory, children, files in os.walk(root, onerror=fail):
+        for name in children:
+            if os.path.islink(os.path.join(directory, name)):
+                raise ValueError(f"symlink in tile revision {root}")
+        for name in files:
+            path = os.path.join(directory, name)
+            key = path[prefix:]
+            info = os.lstat(path)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"irregular file in tile revision: {path}")
+            if name == "metadata.json":
+                if key not in missing_metadata:
+                    raise ValueError(f"unexpected tile metadata {path}")
+                missing_metadata.remove(key)
+            elif name.endswith(".xvt"):
+                if key not in remaining:
+                    raise ValueError(f"unexpected tile {path}")
+                if info.st_size <= 0 or tiles[key].get("byte_length") != info.st_size:
+                    raise ValueError(f"{path} byte length differs from revision record")
+                remaining.remove(key)
+    if remaining or missing_metadata:
+        raise ValueError(f"missing tile or metadata in {root}: {next(iter(remaining or missing_metadata))}")
+
+
+def _check_tile_matrix(metadata_path, metadata, channels, steps, grids, remaining, *, sample):
+    """Match the declared matrix exactly and rotate one decode per step and tier."""
+    revision_root = metadata_path.parents[2]
+    for step in steps:
+        label = step["step"]
+        for tier, grid in grids:
+            base = _tile_path(metadata_path, label, 0, 0, tier).parent.relative_to(revision_root)
+            seed = sha256_bytes(f"{metadata['revision']}:{base}".encode())
+            index = int(seed[:16], 16) % (grid.tiles_x * grid.tiles_y)
+            for y in range(grid.tiles_y):
+                for x in range(grid.tiles_x):
+                    key = f"{base}/t{y}_{x}.xvt"
+                    if key not in remaining:
+                        raise ValueError(f"missing or duplicate tile in matrix: {key}")
+                    record = remaining.pop(key)
+                    if not sample or y * grid.tiles_x + x != index:
+                        continue
+                    data = (revision_root / key).read_bytes()
+                    if sha256_bytes(data) != record.get("sha256"):
+                        raise ValueError(f"{key} SHA-256 differs from revision record")
+                    tile = parse_xvt(data)
+                    _validate_tile_identity(tile, grid, x, y)
+                    if tuple(section.channel for section in tile.sections) != channels:
+                        raise ValueError(f"{key} channel order differs from metadata")
+                    neutral = True
+                    for section in tile.sections:
+                        decoded = _decoded_section(section)
+                        neutral &= decoded == section.channel.neutral_bytes * section.decoded_cell_count
+                    indexes = (step.get("neutral_tile_indexes", []) if tier is None else
+                               step.get("tier_neutral_tile_indexes", {}).get(tier, []))
+                    if metadata.get("neutral_values") is not None and neutral != (index in indexes):
+                        raise ValueError(f"{key} neutral tile declaration differs from its payload")
+
+
 def validate_value_tile_publication(
     web_root: Path,
     *,
     manifest: dict[str, Any] | None = None,
     require_capability: bool = False,
     full_runs: set[tuple[str, str]] | None = None,
+    sample_runs: set[tuple[str, str]] | None = None,
 ) -> dict[str, int]:
     web_root = Path(web_root)
     manifest_path = web_root / "value_tiles" / "v1" / "manifest.json"
@@ -1522,6 +1590,8 @@ def validate_value_tile_publication(
                 }
                 if recorded_metadata != actual_metadata:
                     raise ValueError(f"{revision_path} metadata file set differs from its record")
+            if sample_runs is not None and not validate_fully:
+                _check_revision_files(revision_root, recorded_tiles, recorded_metadata)
             validated_tile_paths: set[str] = set()
             full_variant_jobs: list[tuple[Path, dict[str, Any]]] = []
             for metadata_record in metadata_records:
@@ -1545,6 +1615,9 @@ def validate_value_tile_publication(
                         metadata_path,
                         metadata,
                     )
+                    if sample_runs is not None:
+                        _check_tile_matrix(metadata_path, metadata, _channels, steps, _tile_grids,
+                                           recorded_tiles, sample=run_key in sample_runs)
                     counts["variants"] += 1
                     counts["steps"] += len(steps)
                     counts["tiles"] += variant_tiles
@@ -1571,6 +1644,8 @@ def validate_value_tile_publication(
                 raise ValueError(f"{model}/{run} did not validate every recorded tile")
             if validate_fully and validated_tile_paths != set(recorded_tiles):
                 raise ValueError(f"{model}/{run} did not validate every recorded tile")
+    if sample_runs and not sample_runs.issubset(seen_runs):
+        raise ValueError("sampled value-tile run is absent from the manifest")
     if full_runs is not None:
         missing_full_runs = sorted(full_runs.difference(seen_runs))
         if missing_full_runs:

@@ -5,6 +5,8 @@ import hashlib
 import json
 import math
 
+from pipeline_orchestration.job_plan import expected_horizon_count
+
 
 @dataclass(frozen=True)
 class Model:
@@ -17,9 +19,7 @@ class Model:
         return "ch.meteoschweiz.ogd-forecasting-icon-" + self.id
 
     def maximum_horizon(self, reference):
-        if self.id == "ch2":
-            return 120
-        return 45 if reference.hour == 3 else 33
+        return expected_horizon_count(self.id, reference.strftime("%Y%m%d_%H%M")) - 1
 
 
 MODELS = {"ch1": Model("ch1", 3, 0.01), "ch2": Model("ch2", 6, 0.02)}

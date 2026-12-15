@@ -820,8 +820,10 @@ def value_tile_run_selection(ch1_run: str, ch2_run: str) -> str:
     return f"icon-ch1={ch1_run},icon-ch2={ch2_run}"
 
 
-def should_audit_all_value_tiles(ch1_run: str) -> bool:
-    return ch1_run.endswith("_0300")
+def validation_signature(components: dict[str, str]) -> str:
+    """Static GRIB headers rotate independently of generator and format changes."""
+    return json.dumps({key: components[key] for key in ("source", "runtime", "policy", "settings")},
+                      sort_keys=True)
 
 
 def hydrate_forecast_history(
@@ -895,10 +897,9 @@ def serial_publish_steps(
 
     validate_env = dict(env)
     validate_env["EXPECTED_WEB_EXPORT_DATA_ROOT"] = env["WEB_EXPORT_DATA_ROOT"]
-    if should_audit_all_value_tiles(latest_ch1):
-        validate_env.pop("VALUE_TILE_FULL_VALIDATION_RUNS", None)
-    else:
-        validate_env["VALUE_TILE_FULL_VALIDATION_RUNS"] = value_tile_run_selection(latest_ch1, latest_ch2)
+    validate_env["VALUE_TILE_FULL_VALIDATION_RUNS"] = value_tile_run_selection(latest_ch1, latest_ch2)
+    if env.get("VALUE_TILE_VALIDATION_MODE") == "full":
+        validate_env.pop("VALUE_TILE_FULL_VALIDATION_RUNS")
     run_checked("validate-outputs", [*py, "scripts/validate_outputs.py"], env=validate_env, log_dir=log_dir)
 
 
@@ -1144,17 +1145,23 @@ def run_pipeline(args: argparse.Namespace) -> int:
         "prefetch_next_horizon": args.prefetch_next_horizon,
         "release_profile_only_fields": args.release_profile_only_fields,
     }
+    audit_signature = ""
+    sampled = False
     if args.model_reuse and not args.restore_web_exports:
         state_root = Path(args.model_reuse_state_dir)
         if not state_root.is_absolute():
             state_root = REPO_ROOT / state_root
         reuse_store = ModelReuseStore(state_root, REPO_ROOT / "web_exports")
-        identities = generation_identities(
-            REPO_ROOT, base_env, reuse_settings,
-            on_identity=lambda model, components: log(
-                "model reuse identity: " + json.dumps({"model": model, **components}, sort_keys=True)
-            ),
-        )
+        def capture_identity(model, components):
+            nonlocal audit_signature
+            audit_signature = validation_signature(components)
+            log("model reuse identity: " + json.dumps({"model": model, **components}, sort_keys=True))
+
+        identities = generation_identities(REPO_ROOT, base_env, reuse_settings, on_identity=capture_identity)
+        audit_file = state_root / "tile-audit.json"
+        if audit_signature and audit_file.is_file():
+            sampled = audit_file.read_bytes() == audit_signature.encode()
+        sampled = sampled and base_env.get("VALUE_TILE_VALIDATION_MODE", "sampled") == "sampled"
         if not is_force_refresh(args.run_mode):
             for model, run in (("ch1", latest_ch1), ("ch2", latest_ch2)):
                 receipt = reuse_store.load(
@@ -1201,9 +1208,13 @@ def run_pipeline(args: argparse.Namespace) -> int:
         )
         if args.restore_web_exports:
             restore_web_exports(args, base_env, log_dir)
+        validation_mode = "sampled" if sampled else "latest"
+        if base_env.get("VALUE_TILE_VALIDATION_MODE") == "full":
+            validation_mode = "full"
+        log(f"Value tile validation mode: {validation_mode}")
         serial_publish_steps(
             args,
-            base_env,
+            {**base_env, "VALUE_TILE_VALIDATION_MODE": validation_mode},
             log_dir,
             py,
             latest_ch1=latest_ch1,
@@ -1234,7 +1245,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
                         continue
                     reuse_store.record_validated(model, run, identities[model], source_manifest)
                 except (OSError, ValueError, KeyError, TypeError) as error:
+                    if sampled:
+                        raise RuntimeError(f"unable to verify {model} output inventory") from error
                     log(f"model reuse receipt skipped for {model}: {type(error).__name__}")
+            if audit_signature and not sampled and (REPO_ROOT / "web_exports/value_tiles/v1/manifest.json").is_file():
+                reuse_store.state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                audit_file.write_text(audit_signature)
         if deploy:
             deploy_outputs(args, base_env, log_dir, py)
             fetched = {"ch1": latest_ch1, "ch2": latest_ch2}

@@ -17,7 +17,7 @@ from w_forecast.config import Config, SECTION_ALTITUDES
 from w_forecast.feed import Feed, FILL, pack
 from w_forecast.geometry import Plan, decode_w, horizontal_plan, vertical_brackets
 from w_forecast.grib import download
-from w_forecast.runner import run, revision
+from w_forecast.runner import Source, run, revision, yield_to_primary
 
 
 REFERENCE = dt.datetime(2026, 10, 24, 0, tzinfo=dt.timezone.utc)
@@ -244,6 +244,33 @@ class DownloadTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
+    def test_duplicate_w_requires_matching_path_checksum_and_size(self):
+        source = Source("ch2")
+        self.addCleanup(source.session.close)
+        urls = ["https://rgw.cscs.ch/w?first", "https://rgw.cscs.ch/w?second"]
+        with patch.object(source, "_catalog", return_value={1: urls, 2: urls[:1]}) as catalog:
+            with patch.object(source, "_identity", return_value=("a"*64, 42)):
+                self.assertEqual(source.w_url(REFERENCE, 1), urls[0])
+                self.assertEqual(source.w_url(REFERENCE, 2), urls[0])
+                self.assertIsNone(source.w_url(REFERENCE, 3))
+                catalog.assert_called_once()
+            with patch.object(source, "_identity", side_effect=[("a"*64, 42), ("b"*64, 42)]):
+                with self.assertRaisesRegex(ValueError, "conflicting"):
+                    source.w_url(REFERENCE, 1)
+            urls[1] = "https://rgw.cscs.ch/different"
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                source.w_url(REFERENCE, 1)
+
+    def test_checkpoint_yields_when_primary_takes_lock(self):
+        import fcntl
+        with tempfile.NamedTemporaryFile() as lock, open(lock.name) as waiter:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with patch.dict(os.environ, W_HEAVY_LOCK_FD=str(lock.fileno())), patch(
+                "w_forecast.runner.time.sleep", side_effect=lambda _: fcntl.flock(waiter, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            ), self.assertRaises(SystemExit) as exc:
+                yield_to_primary()
+            self.assertEqual(exc.exception.code, 75)
+
     def test_archive_can_identify_its_code_without_git_installed(self):
         with patch("w_forecast.runner.subprocess.run", side_effect=FileNotFoundError), patch.dict(os.environ, {"W_SOURCE_REVISION": "archived-source"}):
             result = revision()

@@ -371,17 +371,25 @@ def main() -> int:
         ) = validate_map_encodings()
         tile_capability = ((web.get("capabilities") or {}).get("spatial_value_tiles"))
         tile_manifest_exists = Path("web_exports/value_tiles/v1/manifest.json").exists()
+        if os.getenv("ENABLE_VALUE_TILES", "").lower() == "true" and not tile_manifest_exists:
+            raise ValueError("enabled spatial value tiles are missing")
         if bool(tile_capability) != tile_manifest_exists:
             raise ValueError("spatial value-tile capability and manifest must either both exist or both be absent")
         if tile_capability and tile_capability != capability_declaration():
             raise ValueError("spatial value-tile capability declaration differs from contract v1")
         full_tile_runs = parse_value_tile_run_selection(os.getenv("VALUE_TILE_FULL_VALIDATION_RUNS"))
+        sampled = os.getenv("VALUE_TILE_VALIDATION_MODE") == "sampled"
+        if sampled and full_tile_runs != set(latest_runs.items()):
+            raise ValueError("sample selection must match the latest forecast runs")
         tile_counts = validate_value_tile_publication(
             Path("web_exports"),
             require_capability=bool(tile_capability),
-            full_runs=full_tile_runs,
+            full_runs=set() if sampled else full_tile_runs,
+            sample_runs=full_tile_runs if sampled else None,
         )
         tile_validation_scope = "all_runs" if full_tile_runs is None else f"new_runs:{len(full_tile_runs)}"
+        if sampled:
+            tile_validation_scope = "all_files_sampled_latest"
     except Exception as exc:  # noqa: BLE001 - this is a CI guard.
         return fail(str(exc))
 

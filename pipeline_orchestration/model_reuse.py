@@ -167,7 +167,16 @@ def _inventory(root: Path, model: str, run: str) -> dict:
         if not files and product in REQUIRED_ROOTS:
             raise ValueError(f"empty model product: {product}")
 
-    return dict(_hash_inventory_entry(path, root) for path in candidates)
+    inventory = dict(_hash_inventory_entry(path, root) for path in candidates)
+    # Bind the receipt to the encoder's checksums, including unsampled tiles.
+    for key in inventory:
+        if key.startswith("value_tiles/v1/") and key.endswith("/revision.json"):
+            revision = root / key
+            for tile in json.loads(revision.read_bytes())["record"]["tiles"]:
+                name = key.removesuffix("revision.json") + tile["logical_path"]
+                if inventory.get(name) != [tile["byte_length"], tile["sha256"]]:
+                    raise ValueError(f"{name} differs from encoded tile digest")
+    return inventory
 
 
 class ModelReuseStore:

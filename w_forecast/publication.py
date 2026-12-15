@@ -40,7 +40,7 @@ def digest(path):
     return result.hexdigest()
 
 
-def verified(root, model):
+def verified(root, model, *, hash_objects=True):
     """Return the complete, allowlisted closure of a scheduled v2 pointer."""
     pointer = json.loads((root / "latest.json").read_bytes())
     relative = pointer["manifest"]
@@ -104,7 +104,7 @@ def verified(root, model):
             raise ValueError("unsafe or inconsistent W frame")
         path = root / name
         if name not in files and (path.is_symlink() or path.stat().st_size != artifact["bytes"]
-                                  or digest(path) != artifact["sha256"]):
+                                  or (hash_objects and digest(path) != artifact["sha256"])):
             raise ValueError("W object checksum mismatch")
         files.add(name)
     return pointer, manifest, files
@@ -333,6 +333,18 @@ def publish(feed, model, *, allow_section_extension=False):
     def remote(*args, timeout=240):
         subprocess.run([*ssh, target, shlex.join(args)], check=True, timeout=timeout)
 
+    # Only skip object hashing when no bytes are being published. Validate the
+    # local manifest closure and the public manifest, ranges and CORS as usual.
+    current = public_pointer(base, model)
+    if current:
+        with (feed / model / ".writer.lock").open("a") as guard:
+            fcntl.flock(guard, fcntl.LOCK_SH)
+            pointer, _, _ = verified(feed / model, model, hash_objects=False)
+        if current["sha256"] == pointer["sha256"]:
+            verify_https(base, model, pointer)
+            print(json.dumps(dict(model=model, unchanged=True)), flush=True)
+            return
+
     # Keep hardlink snapshots on the source filesystem. They pin bytes without
     # copying hundreds of MB or keeping the producer lock during network I/O.
     with tempfile.TemporaryDirectory(prefix=".publish-", dir=feed) as temporary:
@@ -344,11 +356,6 @@ def publish(feed, model, *, allow_section_extension=False):
                 destination = snapshot / model / name
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 os.link(feed / model / name, destination)
-        current = public_pointer(base, model)
-        if current and current["sha256"] == pointer["sha256"]:
-            verify_https(base, model, pointer)
-            print(json.dumps(dict(model=model, unchanged=True)), flush=True)
-            return
         shutil.copyfile(__file__, snapshot / "publish.py")
         shutil.copyfile(Path(__file__).parent.parent / "deploy/w-prototype/infomaniak-w.htaccess", snapshot / "w.htaccess")
         incoming = sum(p.stat().st_size for p in snapshot.rglob("*") if p.is_file())

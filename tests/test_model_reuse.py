@@ -42,6 +42,16 @@ class ModelReuseTests(unittest.TestCase):
     def record(self):
         self.store.record_validated("ch2", RUN, "generator-v1", self.manifest)
 
+    def test_unsampled_tile_must_match_generator_hash(self):
+        revision = self.web / "value_tiles/v1/icon-ch2" / RUN / "revision"
+        revision.mkdir(parents=True)
+        (revision / "example.xvt").write_bytes(b"corrupt")
+        (revision / "revision.json").write_text(json.dumps({"record": {"tiles": [
+            {"logical_path": "example.xvt", "byte_length": 7, "sha256": "0" * 64}
+        ]}}))
+        with self.assertRaisesRegex(ValueError, "encoded tile digest"):
+            self.record()
+
     def test_reuse_is_bound_to_model_run_and_generator(self):
         self.assertIsNone(self.store.load("ch2", RUN, "generator-v1"))
         self.record()
@@ -321,6 +331,31 @@ class ModelReuseTests(unittest.TestCase):
         self.assertEqual(deployed.call_count, 1)
         self.assertEqual(events, ["hydrate", "validate", "deploy"])
         return {job.name.split("-", 1)[0] for job in jobs.call_args.args[0]}
+
+    def test_audit_marker_requires_success_and_tracks_generator_changes(self):
+        components = dict(source="v1", runtime="r", policy="p", settings="s", static="a")
+        def identities(*args, on_identity=None, **kwargs):
+            if on_identity:
+                on_identity("ch1", components)
+            return {"ch1": "generator-v1", "ch2": "generator-v1"}
+
+        index = self.web / "value_tiles/v1/manifest.json"
+        index.parent.mkdir(parents=True)
+        index.write_text("{}")
+        marker = self.store.state_root / "tile-audit.json"
+        with self.assertRaises(RuntimeError):
+            self.run_fixture_pipeline(identities=identities, failure=RuntimeError("invalid"))
+        self.assertFalse(marker.exists())
+        self.run_fixture_pipeline(identities=identities)
+        self.assertEqual(marker.read_text(), runner.validation_signature(components))
+        components["static"] = "b"
+        with mock.patch.object(ModelReuseStore, "record_validated", side_effect=ValueError("corruption")):
+            with self.assertRaisesRegex(RuntimeError, "unable to verify"):
+                self.run_fixture_pipeline(identities=identities, force=True)
+        components["source"] = "v2"
+        self.assertNotEqual(marker.read_text(), runner.validation_signature(components))
+        self.run_fixture_pipeline(identities=identities)
+        self.assertEqual(marker.read_text(), runner.validation_signature(components))
 
     def test_runner_skips_only_verified_model_and_records_after_validation(self):
         self.record()
