@@ -187,6 +187,16 @@ class ForecastPublicationTests(unittest.TestCase):
         self.assertEqual((self.current / tile).read_bytes(), b"tile")
         self.assertEqual((self.remote / "_previous_web_exports" / tile).read_bytes(), b"x")
 
+    def test_forecast_uses_fresh_shared_report_without_recounting(self):
+        import time
+        state = self.root / ".xcbenz-quota-v1.json"
+        state.write_text(json.dumps({"version": 1, "at": int(time.time()), "bytes": 25000,
+                                     "charges": {"w": [int(time.time()), 1000]}}))
+        result = self.publish(extra_env={"DEPLOY_ACCOUNT_QUOTA_BYTES": "250000000000"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('"scan": false', result.stdout)
+        self.assertEqual(len(json.loads(state.read_text())["charges"]), 2)
+
     def test_quota_helper_counts_preserved_data_and_blocks_before_upload(self):
         result = self.publish(extra_env={"DEPLOY_ACCOUNT_QUOTA_BYTES": "1"})
         self.assertNotEqual(result.returncode, 0)

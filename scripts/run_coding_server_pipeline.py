@@ -527,6 +527,12 @@ def disable_maps(env: dict[str, str], model: str) -> None:
 def job_env(base: dict[str, str], run_dir: Path, name: str) -> dict[str, str]:
     env = dict(base)
     env["XCBENZ_FETCH_TMP_DIR"] = str(run_dir / "tmp" / safe_name(name))
+    # Concurrent first imports in an empty container race on the default
+    # Earthkit configuration and can leave a worker with a private umask.
+    if not (Path.home() / ".config/earthkit/data/config.yaml").exists():
+        env.setdefault("EARTHKIT_DATA_CONFIG_FILE", str(
+            run_dir / "earthkit" / safe_name(name) / "config.yaml"
+        ))
     return env
 
 

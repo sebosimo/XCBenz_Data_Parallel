@@ -32,6 +32,14 @@ def _split_jobs(run_tag: str):
 
 
 class RunCodingServerPipelineTests(unittest.TestCase):
+    def test_earthkit_initialization_is_isolated_without_overriding_user_settings(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(Path, "home", return_value=Path(tmp)):
+            first = runner.job_env({}, Path(tmp), "first")
+            second = runner.job_env({}, Path(tmp), "second")
+            key = "EARTHKIT_DATA_CONFIG_FILE"
+            self.assertNotEqual(first[key], second[key])
+            self.assertEqual(runner.job_env({key: "custom"}, Path(tmp), "first")[key], "custom")
+
     def test_export_chunk_expectations_match_cli_fetch_plan(self):
         for layout in ("combined", "split"):
             with self.subTest(layout=layout), mock.patch.dict(runner.os.environ, {
