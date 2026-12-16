@@ -183,7 +183,11 @@ preflight_remote_capacity() {
   if (( DEPLOY_ACCOUNT_QUOTA_BYTES == 0 )); then
     log "Account quota ceiling is not configured; relying on the allocation probe"
   fi
-  retry "preflight remote account capacity" \
+  # Reopen stdin for each SSH retry.
+  retry "preflight remote account capacity" run_capacity_check
+}
+
+run_capacity_check() {
     ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
       set -eu
       mkdir -p '$REMOTE_ROOT'
@@ -200,9 +204,6 @@ preflight_remote_capacity() {
       rm -f \"\$probe\"
       trap - 0 HUP INT TERM
       if [ '$DEPLOY_ACCOUNT_QUOTA_BYTES' -gt 0 ]; then
-        usage=\$(du -sxk '$DEPLOY_ACCOUNT_QUOTA_USAGE_ROOT')
-        usage_kib=\$(printf '%s' \"\$usage\" | awk '{print \$1}')
-        usage_bytes=\$((usage_kib * 1024))
         live_kib=0
         for subtree in live_stations webcams radar_maps airspace fai_records satellite_cloud_maps w_forecast; do
           if [ -d '$REMOTE_CURRENT'/\"\$subtree\" ]; then
@@ -212,15 +213,13 @@ preflight_remote_capacity() {
           fi
         done
         preserved_live_bytes=\$((live_kib * 1024))
-        projected=\$((usage_bytes + $local_bytes + preserved_live_bytes + $DEPLOY_ACCOUNT_QUOTA_RESERVE_BYTES))
-        if [ \"\$projected\" -gt '$DEPLOY_ACCOUNT_QUOTA_BYTES' ]; then
-          echo \"Account quota preflight failed: usage=\$usage_bytes upload=$local_bytes preserved_live=\$preserved_live_bytes reserve=$DEPLOY_ACCOUNT_QUOTA_RESERVE_BYTES quota=$DEPLOY_ACCOUNT_QUOTA_BYTES\" >&2
-          exit 56
-        fi
+        python3 - '$REMOTE_ROOT' --account '$DEPLOY_ACCOUNT_QUOTA_USAGE_ROOT' \\
+          --quota '$DEPLOY_ACCOUNT_QUOTA_BYTES' --reserve '$DEPLOY_ACCOUNT_QUOTA_RESERVE_BYTES' \\
+          --token '$candidate_owner' --incoming \"\$(( $local_bytes + preserved_live_bytes ))\"
       fi
       df -Pk '$REMOTE_ROOT' >&2
       df -Pik '$REMOTE_ROOT' >&2
-    "
+    " < "$(dirname "$0")/hosting_capacity.py"
 }
 
 probe_current_manifest() {

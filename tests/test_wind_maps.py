@@ -7,6 +7,8 @@ import xarray as xr
 from wind_maps import (
     HorizontalMapGeometry,
     _HorizontalWeights,
+    _SubsetWeights,
+    _vertical_weights,
     _interpolate_vertical,
     _single_level_values,
     WindMapAccumulator,
@@ -104,6 +106,26 @@ class WindMapTests(unittest.TestCase):
         result = _interpolate_vertical(heights, values, 10.0)
 
         self.assertTrue(np.all(np.isnan(result)))
+
+    def test_coarse_wind_uses_identical_fine_triangles_and_nan_policy(self):
+        x, y = np.meshgrid(np.linspace(-.2, 1.2, 17), np.linspace(-.05, 1.05, 10))
+        parent = _HorizontalWeights([0., 0., 1., 1., .6], [0., 1., 0., 1., .4], x, y)
+        values = np.array([3., 5., -4., 9., 7.], dtype=np.float32)
+        for stride in (1, 2, 3):
+            subset = _SubsetWeights(parent, stride)
+            for value in (11., np.nan):
+                values[0] = value
+                expected = parent.apply(values)[::stride, ::stride]
+                actual = subset.apply(values[subset.source_indices])
+                np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+
+    def test_vertical_geometry_reused_for_both_components_and_level_orders(self):
+        h = np.array([[0, 0, 20], [10, 5, 25], [20, 10, 30]], dtype=np.float32)
+        for z in (h, h[::-1]):
+            weights = _vertical_weights(z, 8)
+            for velocity in (z, z * -2):
+                result = weights.apply(velocity)
+                np.testing.assert_allclose(result, [8, 8, np.nan] if velocity is z else [-16, -16, np.nan])
 
     def test_horizontal_weights_do_not_extrapolate_far_outside_domain(self):
         weights = _HorizontalWeights(

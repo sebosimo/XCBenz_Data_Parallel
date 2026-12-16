@@ -94,7 +94,9 @@ class GeometryTests(unittest.TestCase):
             self.assertLess(stats["decoded_levels"], 10)
             for record in records:
                 record.update(endStep="0m", forecastTime=0, indicatorOfUnitOfTimeRange=0)
+            cached = plan.level_cells
             zero, _ = decode_w("unused", plan, REFERENCE, 0)
+            self.assertIs(plan.level_cells, cached)
             np.testing.assert_allclose(zero, native, equal_nan=True)
             records[0]["forecastTime"] = 2
             with self.assertRaisesRegex(ValueError, "reference time"):

@@ -1,5 +1,6 @@
 """Cache horizontal weights and HHL brackets; stream W through those brackets."""
 
+from functools import cached_property
 import json
 import os
 from pathlib import Path
@@ -110,6 +111,19 @@ class Plan:
         for key, value in arrays.items():
             setattr(self, key, value)
 
+    @cached_property
+    def level_cells(self):
+        # Both neighbours use the same positions. Index once per grid instead
+        # of building two million-cell masks per altitude, level and hour.
+        cells = {}
+        for row, lower in enumerate(self.lower):
+            for level in np.unique(lower):
+                if level:
+                    indices = np.flatnonzero(lower == level).astype(np.int32)
+                    cells.setdefault(int(level), []).append((row, indices, False))
+                    cells.setdefault(int(level) - 1, []).append((row, indices, True))
+        return cells
+
     def regrid(self, source_values):
         result = np.full(self.config.width * self.config.height, np.nan, dtype=np.float32)
         sampled = source_values[self.vertices]
@@ -163,8 +177,7 @@ def prepare(config, horizontal_path, vertical_path, cache_path, static_hashes):
 def decode_w(path, plan, reference_time, horizon):
     """Only one native GRIB level plus the requested altitude fields live in RAM."""
     native = np.zeros(plan.lower.shape, dtype=np.float32)
-    needed = set(np.unique(plan.lower[plan.lower > 0]).tolist())
-    needed |= {v - 1 for v in needed}
+    needed = plan.level_cells
     seen = set()
     decoded = 0
     with messages(path) as records:
@@ -190,11 +203,9 @@ def decode_w(path, plan, reference_time, horizon):
             values = codes_get_values(h)[plan.source_indices].astype(np.float32)
             missing = float(codes_get(h, "missingValue"))
             values[values == missing] = np.nan
-            for row in range(len(plan.config.all_altitudes)):
-                low = plan.lower[row] == level
-                high = (plan.lower[row] > 0) & (plan.lower[row] - 1 == level)
-                native[row, low] += values[low] * (1 - plan.fraction[row, low])
-                native[row, high] += values[high] * plan.fraction[row, high]
+            for row, cells, upper in needed[level]:
+                weight = plan.fraction[row, cells]
+                native[row, cells] += values[cells] * (weight if upper else 1 - weight)
             decoded += 1
     if seen != set(range(1, 82)):
         raise ValueError("W file is truncated; expected all 81 half levels")

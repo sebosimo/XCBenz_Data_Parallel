@@ -392,7 +392,7 @@ def run_checked(
     log_path.write_text(completed.stdout or "", encoding="utf-8")
     if label == "deploy-data-host":
         for line in (completed.stdout or "").splitlines():
-            if line.startswith("[publish-time] "):
+            if line.startswith(("[publish-time] ", '{"account_used_bytes":')):
                 log(line)
     if completed.returncode != 0 and not allow_failure:
         raise SystemExit(f"{label} failed with exit {completed.returncode}; see {log_path}")

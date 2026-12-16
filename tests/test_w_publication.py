@@ -15,7 +15,7 @@ import numpy as np
 
 from w_forecast.config import Config
 from w_forecast.feed import Feed
-from w_forecast.publication import capacity, lease, promote, prune, publish, verified, verify_https
+from w_forecast.publication import lease, promote, prune, publish, verified, verify_https
 
 
 class WPublicationTests(unittest.TestCase):
@@ -188,17 +188,6 @@ class WPublicationTests(unittest.TestCase):
         self.assertEqual(unknown.read_text(), "keep")
         verified(target, "ch1")
 
-    def test_quota_checks_fail_before_upload_and_ignore_shared_host_free_space(self):
-        with patch("w_forecast.publication.subprocess.run") as run:
-            run.return_value.stdout = "245000000 .\n"
-            with self.assertRaisesRegex(ValueError, "quota"):
-                capacity(self.remote, 1024**3)
-        with patch("w_forecast.publication.subprocess.run") as run, patch("w_forecast.publication.shutil.disk_usage") as usage:
-            run.return_value.stdout = "1 .\n"
-            usage.return_value.free = 1024
-            with self.assertRaisesRegex(ValueError, "filesystem reserve"):
-                capacity(self.remote, 1024**3)
-
     def publish_env(self):
         return dict(INFOMANIAK_HOST="fixture", INFOMANIAK_USER="test",
                     INFOMANIAK_DATA_ROOT=str(self.remote), INFOMANIAK_SSH_KEY_PATH="fixture-key",
@@ -249,6 +238,8 @@ class WPublicationTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 publish(self.stage, "ch1")
         self.assertIn("rm -rf --", calls[-1][-1])
+        self.assertIn("--incoming", calls[0][-1])
+        self.assertIn("--token w-", calls[0][-1])
         self.assertFalse(list(self.stage.glob(".publish-*")))
         verified(self.stage / "ch1", "ch1")
 

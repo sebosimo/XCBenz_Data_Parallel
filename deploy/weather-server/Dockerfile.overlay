@@ -1,7 +1,7 @@
 # Only for releases with identical requirements and base runtime.
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
-COPY value_tiles.py /app/
+COPY value_tiles.py wind_maps.py wind_directions.py /app/
 COPY pipeline_orchestration/ /app/pipeline_orchestration/
 COPY scripts/ /app/scripts/
 COPY w_forecast/ /app/w_forecast/

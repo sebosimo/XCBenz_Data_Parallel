@@ -17,6 +17,24 @@ All forecast and hydration SSH connections require an independently verified
 known-hosts file. First-use trust and `ssh-keyscan` are not publication
 controls.
 
+## Shared usage estimate
+
+Forecast and vertical wind publishers share a private account-home report
+`.xcbenz-quota-v1.json`. The hosting maintenance command checks for a retired
+forecast under its own rotation lock and refreshes the account total after
+five hours. Run it periodically with the same pinned SSH settings as the W
+publisher. Only the generation older than the rollback tree is disposable.
+
+Each upload reserves its estimated bytes before transfer. Forecast estimates
+include the complete preserved feeds even if linking succeeds. Reservations
+are serialized, retries are idempotent and a refresh carries recent charges
+for two hours to cover in-flight uploads. A missing, malformed or six-hour-old
+report or a projection reaching 80% of quota requires a successful live scan.
+The separate filesystem reserve still applies. Usage by other applications
+can change between measurements. The 20% margin limits that exposure.
+A failed transfer can overstate usage until refresh. The runner records the
+estimate, reserved bytes and whether a scan ran.
+
 ## Rollback tree decision
 
 `_previous_web_exports` remains a complete tree for now. The forecast commit

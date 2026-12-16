@@ -29,7 +29,6 @@ HASH = r"[0-9a-f]{64}"
 MANIFEST = re.compile(r"runs/\d{8}_\d{4}/" + HASH + r"\.json")
 OBJECT = re.compile(r"objects/" + HASH + r"\.wvp")
 QUOTA = 250_000_000_000
-RESERVE = 5 * 1024**3
 
 
 def digest(path):
@@ -135,20 +134,6 @@ def lease(root):
         finally:
             if (lock / "owner").exists() and (lock / "owner").read_text().strip() == owner:
                 shutil.rmtree(lock)
-
-
-def capacity(root, incoming, quota=QUOTA):
-    # Account quota, not the hosting server's shared filesystem capacity.
-    # Infomaniak mounts provider-managed backup snapshots below the home dir.
-    # Stay on the active account filesystem instead of recounting remote NFS.
-    result = subprocess.run(["nice", "-n", "19", "du", "-sxk", str(Path.home())], check=True,
-                            capture_output=True, text=True, timeout=600)
-    used = int(result.stdout.split()[0]) * 1024
-    if used + incoming + RESERVE > quota:
-        raise ValueError(f"Infomaniak quota preflight failed: used={used} incoming={incoming} quota={quota}")
-    if shutil.disk_usage(root).free < incoming + RESERVE:
-        raise ValueError("Infomaniak filesystem reserve would be crossed")
-    print(json.dumps(dict(account_used_bytes=used, incoming_bytes=incoming, quota_bytes=quota)), flush=True)
 
 
 def prune(root, now=None):
@@ -311,8 +296,7 @@ def verify_https(base, model, expected):
     print(json.dumps(dict(model=model, https_verified=True)), flush=True)
 
 
-def publish(feed, model, *, allow_section_extension=False):
-    """Snapshot verified source files, stage remotely, then promote under v1."""
+def transport():
     env = os.environ
     host, user, root = (env[n] for n in ("INFOMANIAK_HOST", "INFOMANIAK_USER", "INFOMANIAK_DATA_ROOT"))
     key, known = (env[n] for n in ("INFOMANIAK_SSH_KEY_PATH", "INFOMANIAK_KNOWN_HOSTS_PATH"))
@@ -325,7 +309,26 @@ def publish(feed, model, *, allow_section_extension=False):
            "-o", "UserKnownHostsFile=" + known, "-o", "ConnectTimeout=10",
            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
     target = user + "@" + host
-    stage = root.rstrip("/") + "/.w-upload-" + uuid.uuid4().hex
+    return ssh, target, root.rstrip("/")
+
+
+def remote_capacity(ssh, target, root, *, incoming=None):
+    helper = Path(__file__).resolve().parents[1] / "scripts" / "hosting_capacity.py"
+    args = ["python3", "-", root]
+    if incoming is None:
+        args += ["--maintain"]
+    else:
+        args += ["--quota", os.environ.get("DEPLOY_ACCOUNT_QUOTA_BYTES", str(QUOTA)),
+                 "--incoming", str(incoming), "--token", "w-" + uuid.uuid4().hex]
+    subprocess.run([*ssh, target, shlex.join(args)], input=helper.read_bytes(),
+                   check=True, timeout=900)
+
+
+def publish(feed, model, *, allow_section_extension=False):
+    """Snapshot verified source files, stage remotely, then promote under v1."""
+    env = os.environ
+    ssh, target, root = transport()
+    stage = root + "/.w-upload-" + uuid.uuid4().hex
     base = env.get("DATA_HOST_BASE_URL", "https://data.xcbenz.com").rstrip("/") + "/web_exports/w_forecast/"
     if not base.startswith("https://"):
         raise ValueError("public W feed requires HTTPS")
@@ -360,14 +363,10 @@ def publish(feed, model, *, allow_section_extension=False):
         shutil.copyfile(Path(__file__).parent.parent / "deploy/w-prototype/infomaniak-w.htaccess", snapshot / "w.htaccess")
         incoming = sum(p.stat().st_size for p in snapshot.rglob("*") if p.is_file())
         try:
+            remote_capacity(ssh, target, root, incoming=incoming)
             remote("mkdir", "-p", stage)
-            transport = shlex.join(ssh)
-            subprocess.run(["rsync", "-rt", "-e", transport, str(snapshot / "publish.py"),
-                            target + ":" + stage + "/publish.py"], check=True, timeout=60)
-            remote("timeout", "630", "python3", stage + "/publish.py", "preflight",
-                   "--root", root, "--incoming", str(incoming),
-                   "--quota", env.get("DEPLOY_ACCOUNT_QUOTA_BYTES", str(QUOTA)), timeout=660)
-            subprocess.run(["rsync", "-rt", "--chmod=D755,F644", "-e", transport,
+            transport_cmd = shlex.join(ssh)
+            subprocess.run(["rsync", "-rt", "--chmod=D755,F644", "-e", transport_cmd,
                             str(snapshot) + "/", target + ":" + stage + "/"], check=True, timeout=600)
             remote("timeout", "210", "python3", stage + "/publish.py", "promote",
                    "--root", root, "--stage", stage, "--model", model,
@@ -379,21 +378,19 @@ def publish(feed, model, *, allow_section_extension=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("publish", "preflight", "promote"))
+    parser.add_argument("action", choices=("publish", "maintain", "promote"))
     parser.add_argument("--root", type=Path)
     parser.add_argument("--stage", type=Path)
     parser.add_argument("--feed", type=Path)
     parser.add_argument("--model", choices=("ch1", "ch2"))
-    parser.add_argument("--incoming", type=int)
-    parser.add_argument("--quota", type=int, default=QUOTA)
     parser.add_argument("--allow-section-extension", action="store_true",
                         help="One-time rollout: add a section index to a run with identical map data")
     args = parser.parse_args()
     try:
         if args.action == "publish":
             publish(args.feed.resolve(), args.model, allow_section_extension=args.allow_section_extension)
-        elif args.action == "preflight":
-            capacity(args.root, args.incoming, args.quota)
+        elif args.action == "maintain":
+            remote_capacity(*transport())
         else:
             promote(args.root, args.stage, args.model, allow_section_extension=args.allow_section_extension)
     except BlockingIOError as error:

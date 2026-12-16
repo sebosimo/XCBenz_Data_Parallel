@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from wind_maps import WindMapAccumulator, WindMapLevel
+from wind_maps import WindMapAccumulator, WindMapLevel, _SubsetWeights
 
 
 ALTITUDES_M = (1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 7000, 8000)
@@ -17,24 +17,8 @@ SCALE = 0.25
 MISSING = -32768
 
 
-class _SubsetWeights:
-    """Reuse the fine grid's triangles, retaining only coarse targets and sources."""
-
-    def __init__(self, parent, stride):
-        flat_targets = np.arange(np.prod(parent.output_shape)).reshape(parent.output_shape)[::stride, ::stride]
-        self.output_shape = flat_targets.shape
-        lookup = np.full(np.prod(parent.output_shape), -1, dtype=np.int32)
-        lookup[flat_targets.ravel()] = np.arange(flat_targets.size)
-        inside = lookup[parent.inside_target] >= 0
-        outside = lookup[parent.outside_target] >= 0
-        vertices = parent.vertices[inside]
-        nearest = parent.outside_source[outside]
-        self.source_indices = np.unique(np.concatenate((vertices.ravel(), nearest)))
-        self.inside_target = lookup[parent.inside_target[inside]]
-        self.outside_target = lookup[parent.outside_target[outside]]
-        self.vertices = np.searchsorted(self.source_indices, vertices)
-        self.outside_source = np.searchsorted(self.source_indices, nearest)
-        self.weights = parent.weights[inside]
+class _DirectionWeights(_SubsetWeights):
+    """Direction arrows allow missing neighbours with zero weight."""
 
     def apply(self, values):
         flat = np.full(np.prod(self.output_shape), np.nan, dtype=np.float32)
@@ -68,7 +52,7 @@ class WindDirectionAccumulator(WindMapAccumulator):
         stride = round(ratio)
         if stride < 1 or not np.isclose(stride, ratio):
             raise ValueError("0.08-degree directions must align with the forecast grid")
-        self.weights = _SubsetWeights(parent.weights, stride)
+        self.weights = _DirectionWeights(parent.weights, stride)
         indices = self.weights.source_indices
         self.source_indices = parent.source_indices[indices]
         self.heights_full = parent.heights_full[:, indices]

@@ -187,6 +187,13 @@ class ForecastPublicationTests(unittest.TestCase):
         self.assertEqual((self.current / tile).read_bytes(), b"tile")
         self.assertEqual((self.remote / "_previous_web_exports" / tile).read_bytes(), b"x")
 
+    def test_quota_helper_counts_preserved_data_and_blocks_before_upload(self):
+        result = self.publish(extra_env={"DEPLOY_ACCOUNT_QUOTA_BYTES": "1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stderr.count("account quota reserve would be crossed"), 2)
+        self.assertTrue((self.current / "old-forecast").is_file())
+        self.assert_unrelated_candidate_preserved()
+
     def test_history_rsync_failure_propagates_and_cleans_lease(self):
         result = self.publish("upload", history=True)
         self.assertEqual(result.returncode, 23, result.stdout + result.stderr)

@@ -327,13 +327,26 @@ def _level_cell_values(data, spatial_dim, expected_levels=None):
     return values.astype(np.float32, copy=False)
 
 
-def _interpolate_vertical(heights, values, target_h):
-    z = heights
-    vals = values
-    if np.nanmedian(z[0] - z[-1]) > 0:
-        z = z[::-1]
-        vals = vals[::-1]
+@dataclass(frozen=True)
+class _VerticalWeights:
+    reverse: bool
+    lower: np.ndarray
+    fraction: np.ndarray
+    valid: np.ndarray
 
+    def apply(self, values):
+        vals = values[::-1] if self.reverse else values
+        cols = np.arange(vals.shape[1])
+        v0 = vals[self.lower, cols]
+        v1 = vals[self.lower + 1, cols]
+        out = (v0 + self.fraction * (v1 - v0)).astype(np.float32, copy=False)
+        out[~self.valid] = np.nan
+        return out
+
+
+def _vertical_weights(heights, target_h):
+    reverse = np.nanmedian(heights[0] - heights[-1]) > 0
+    z = heights[::-1] if reverse else heights
     target = np.float32(target_h)
     z_min = z[0]
     z_max = z[-1]
@@ -344,14 +357,13 @@ def _interpolate_vertical(heights, values, target_h):
     cols = np.arange(z.shape[1])
     z0 = z[idx0, cols]
     z1 = z[idx1, cols]
-    v0 = vals[idx0, cols]
-    v1 = vals[idx1, cols]
     denom = z1 - z0
     frac = np.divide(target - z0, denom, out=np.zeros_like(z0, dtype=np.float32), where=denom != 0)
-    out = v0 + frac * (v1 - v0)
-    out = out.astype(np.float32, copy=False)
-    out[~valid] = np.nan
-    return out
+    return _VerticalWeights(reverse, idx0.astype(np.int32), frac, valid)
+
+
+def _interpolate_vertical(heights, values, target_h):
+    return _vertical_weights(heights, target_h).apply(values)
 
 
 def _single_level_values(data, spatial_dim):
@@ -407,6 +419,26 @@ class _HorizontalWeights:
         if self.outside_target.size:
             flat[self.outside_target] = source_values[self.outside_source]
         return flat.reshape(self.output_shape).astype(np.float32, copy=False)
+
+
+class _SubsetWeights(_HorizontalWeights):
+    """Reuse the fine grid's triangles, retaining only coarse targets and sources."""
+
+    def __init__(self, parent, stride):
+        flat_targets = np.arange(np.prod(parent.output_shape)).reshape(parent.output_shape)[::stride, ::stride]
+        self.output_shape = flat_targets.shape
+        lookup = np.full(np.prod(parent.output_shape), -1, dtype=np.int32)
+        lookup[flat_targets.ravel()] = np.arange(flat_targets.size)
+        inside = lookup[parent.inside_target] >= 0
+        outside = lookup[parent.outside_target] >= 0
+        vertices = parent.vertices[inside]
+        nearest = parent.outside_source[outside]
+        self.source_indices = np.unique(np.concatenate((vertices.ravel(), nearest)))
+        self.inside_target = lookup[parent.inside_target[inside]]
+        self.outside_target = lookup[parent.outside_target[outside]]
+        self.vertices = np.searchsorted(self.source_indices, vertices)
+        self.outside_source = np.searchsorted(self.source_indices, nearest)
+        self.weights = parent.weights[inside]
 
 
 class HorizontalMapGeometry:
@@ -489,6 +521,7 @@ class WindMapAccumulator:
         )
         self.started_at = time.monotonic()
         self.wind_elapsed_seconds = 0.0
+        self._vertical = {}
         self.max_wind_seconds = float(config.max_seconds)
         self.prepared = False
         self.budget_exceeded = False
@@ -550,27 +583,40 @@ class WindMapAccumulator:
         try:
             if not self.prepared:
                 self._prepare(fields)
+                # The full target grid stays available to other map products.
+                self._output_weights = self.weights
+                self._wind_sources = self.source_indices
+                if self.web_grid_stride > 1:
+                    self._output_weights = _SubsetWeights(self.weights, self.web_grid_stride)
+                    self._wind_sources = self.source_indices[self._output_weights.source_indices]
             spatial_dim, _, _ = _lat_lon_coord(fields["U"].squeeze())
             u_all = _level_cell_values(fields["U"], spatial_dim, expected_levels=self.heights_full.shape[0])
             v_all = _level_cell_values(fields["V"], spatial_dim, expected_levels=self.heights_full.shape[0])
-            u_source = u_all[:, self.source_indices]
-            v_source = v_all[:, self.source_indices]
+            u_source = u_all[:, self._wind_sources]
+            v_source = v_all[:, self._wind_sources]
             u10_source = v10_source = None
             if "U_10M" in fields and "V_10M" in fields:
-                u10_source = _single_level_values(fields["U_10M"], spatial_dim)[self.source_indices]
-                v10_source = _single_level_values(fields["V_10M"], spatial_dim)[self.source_indices]
+                u10_source = _single_level_values(fields["U_10M"], spatial_dim)[self._wind_sources]
+                v10_source = _single_level_values(fields["V_10M"], spatial_dim)[self._wind_sources]
             valid_time = ref_time + datetime.timedelta(hours=int(horizon))
             if valid_time.tzinfo is None:
                 valid_time = valid_time.replace(tzinfo=datetime.timezone.utc)
 
             for level in self.config.enabled_levels:
                 if level.name == "10m_AGL" and u10_source is not None and v10_source is not None:
-                    u_target = self.weights.apply(u10_source)
-                    v_target = self.weights.apply(v10_source)
+                    u_target = self._output_weights.apply(u10_source)
+                    v_target = self._output_weights.apply(v10_source)
                 else:
-                    heights = self.heights_full - self.surface_height if level.type == "AGL" else self.heights_full
-                    u_target = self.weights.apply(_interpolate_vertical(heights, u_source, level.h))
-                    v_target = self.weights.apply(_interpolate_vertical(heights, v_source, level.h))
+                    key = (level.type, level.h)
+                    if key not in self._vertical:
+                        subset = self._output_weights.source_indices if self.web_grid_stride > 1 else slice(None)
+                        heights = self.heights_full[:, subset]
+                        if level.type == "AGL":
+                            heights = heights - self.surface_height[subset]
+                        self._vertical[key] = _vertical_weights(heights, level.h)
+                    vertical = self._vertical[key]
+                    u_target = self._output_weights.apply(vertical.apply(u_source))
+                    v_target = self._output_weights.apply(vertical.apply(v_source))
                 self._write_direct_step(level, horizon, valid_time, u_target, v_target)
             return True
         except Exception as exc:
@@ -649,7 +695,7 @@ class WindMapAccumulator:
         return decoded
 
     def _encode_web_component(self, values):
-        values = np.asarray(values[:: self.web_grid_stride, :: self.web_grid_stride], dtype=float)
+        values = np.asarray(values, dtype=float)
         values = self._packed_wind_values(values)
         scaled = np.rint(values / WIND_WEB_SCALE_FACTOR)
         missing = ~np.isfinite(scaled)
