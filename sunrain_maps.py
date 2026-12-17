@@ -5,6 +5,7 @@ import shutil
 
 import numpy as np
 
+from forecast_zoom import write_zoom
 from wind_maps import HorizontalMapGeometry, _lat_lon_coord
 
 
@@ -75,6 +76,9 @@ def encode_sunshine_percent_codes(fraction_pct):
     return encoded
 
 
+SUNRAIN_MAX_MM = 80.0
+
+
 def encode_rain_amount_codes(precipitation_mm):
     values = np.asarray(precipitation_mm, dtype=np.float32)
     encoded = np.zeros(values.shape, dtype="u1")
@@ -94,7 +98,7 @@ def encode_rain_amount_codes(precipitation_mm):
     codes[high] = 201 + np.rint(mm[high] - 31.0).astype(np.int16)
     codes = np.clip(codes, 101, 250)
 
-    clipped_count = int(np.count_nonzero(mm > 80.0))
+    clipped_count = int(np.count_nonzero(mm > SUNRAIN_MAX_MM))
     encoded[finite] = codes.astype("u1")
     return encoded, clipped_count
 
@@ -155,7 +159,7 @@ class SunRainMapAccumulator:
 
     def _map_optional_source(self, values_by_source, source_name):
         if source_name not in values_by_source:
-            return np.full(self.target_lat.shape, np.nan, dtype=np.float32)
+            return np.full(self.weights.output_shape, np.nan, dtype=np.float32)
         return self._map_source(values_by_source[source_name])
 
     def append(self, sample_field, radiation_values_by_source, rain_values_by_source, horizon, ref_time):
@@ -206,6 +210,15 @@ class SunRainMapAccumulator:
             step_label = f"H{int(horizon):03d}" if self.model == "ch2" else f"H{int(horizon):02d}"
             os.makedirs(self.steps_dir, exist_ok=True)
             step_path = os.path.join(self.steps_dir, f"{step_label}.bin")
+            zoom = {}
+            stride = self.horizontal_geometry.zoom_factor
+            if stride > 1:
+                zoom = write_zoom(step_path, self.model, {"sunrain_code": encoded.tobytes()})
+                encoded = encoded[::stride, ::stride]
+                rain_mask = rain_mask[::stride, ::stride]
+                sunshine_mask = sunshine_mask[::stride, ::stride]
+                precipitation = precipitation[::stride, ::stride]
+                clipped_count = int(np.count_nonzero(np.isfinite(precipitation) & (precipitation > SUNRAIN_MAX_MM)))
             with open(step_path, "wb") as f:
                 f.write(encoded.ravel().tobytes())
 
@@ -216,6 +229,7 @@ class SunRainMapAccumulator:
             valid_precip = precipitation[np.isfinite(precipitation)]
             self.steps.append(
                 {
+                    **zoom,
                     "step": step_label,
                     "horizon": int(horizon),
                     "valid_time": valid_time.isoformat(),

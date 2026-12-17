@@ -4,6 +4,7 @@ import os
 
 import numpy as np
 
+from forecast_zoom import write_zoom
 from wind_maps import HorizontalMapGeometry, _lat_lon_coord
 
 
@@ -148,7 +149,8 @@ class RainMapAccumulator:
             step_label = f"H{int(horizon):03d}" if self.model == "ch2" else f"H{int(horizon):02d}"
             scaled = np.rint(precipitation / RAIN_SCALE_FACTOR)
             finite_scaled = np.isfinite(scaled)
-            clipped_count = int(np.count_nonzero(finite_scaled & (scaled > RAIN_MAX_ENCODED_VALUE)))
+            stride = self.horizontal_geometry.zoom_factor
+            clipped_count = int(np.count_nonzero((finite_scaled & (scaled > RAIN_MAX_ENCODED_VALUE))[::stride, ::stride]))
 
             encoded = np.empty(precipitation.size * len(RAIN_COMPONENTS), dtype="u1")
             scaled[~finite_scaled] = RAIN_FILL_VALUE
@@ -157,6 +159,11 @@ class RainMapAccumulator:
 
             os.makedirs(self.steps_dir, exist_ok=True)
             step_path = os.path.join(self.steps_dir, f"{step_label}.bin")
+            zoom = {}
+            if stride > 1:
+                zoom = write_zoom(step_path, self.model, {"rain": encoded.tobytes()})
+                encoded = encoded.reshape(precipitation.shape)[::stride, ::stride]
+                precipitation = precipitation[::stride, ::stride]
             with open(step_path, "wb") as f:
                 f.write(encoded.tobytes())
 
@@ -167,6 +174,7 @@ class RainMapAccumulator:
             valid_precip = precipitation[np.isfinite(precipitation)]
             self.steps.append(
                 {
+                    **zoom,
                     "step": step_label,
                     "horizon": int(horizon),
                     "valid_time": valid_time.isoformat(),

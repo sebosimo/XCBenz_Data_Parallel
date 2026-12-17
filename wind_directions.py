@@ -52,7 +52,7 @@ class WindDirectionAccumulator(WindMapAccumulator):
         stride = round(ratio)
         if stride < 1 or not np.isclose(stride, ratio):
             raise ValueError("0.08-degree directions must align with the forecast grid")
-        self.weights = _DirectionWeights(parent.weights, stride)
+        self.weights = _DirectionWeights(parent.weights, stride * parent.horizontal_geometry.zoom_factor)
         indices = self.weights.source_indices
         self.source_indices = parent.source_indices[indices]
         self.heights_full = parent.heights_full[:, indices]

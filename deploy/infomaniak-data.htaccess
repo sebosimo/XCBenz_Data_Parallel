@@ -4,12 +4,13 @@ Options -Indexes
   Header set Access-Control-Allow-Origin "*"
   Header set Access-Control-Allow-Methods "GET, HEAD, OPTIONS"
   Header set Access-Control-Allow-Headers "Origin, Range, Accept, Content-Type"
+  Header set Access-Control-Expose-Headers "Content-Range, Content-Length, Accept-Ranges"
   Header set X-Content-Type-Options "nosniff"
 </IfModule>
 
 AddType application/json .json
 AddType application/geo+json .geojson
-AddType application/octet-stream .bin .xvt
+AddType application/octet-stream .bin .xvt .xvz
 
 <IfModule mod_mime.c>
   # Keep .br strictly as content-coding metadata so the underlying
@@ -34,6 +35,7 @@ AddType application/octet-stream .bin .xvt
   # Profile offsets address raw float32 bytes. Compressed ranges cannot be
   # decoded independently and do not have the same offsets as the raw data.
   SetEnvIfNoCase Range . no-gzip=1 no-brotli=1
+  SetEnvIf Request_URI "\.xvz$" no-gzip=1 no-brotli=1
   SetEnvIf Request_URI "^/web_exports/(live_stations/(latest|manifest)\.json|webcams/(latest|catalog)\.json|webcams/history/index\.json|webcams/thumbs/[^/]+\.jpg)$" xcbenz_live_no_cache=1
   SetEnvIf Request_URI "^/web_exports/value_tiles/v1/[^/]+/[^/]+/[0-9a-f]{12}/" xcbenz_value_tile_immutable=1
   SetEnvIf Request_URI "^/web_exports/(?:wind_maps|sunrain_maps|rain_maps|cloud_maps|sunshine_maps|emagrams|region_forecasts|thermal_panels)/[^/]+/[0-9]{8}_[0-9]{4}/" xcbenz_run_immutable=1
@@ -49,6 +51,9 @@ AddType application/octet-stream .bin .xvt
 
 <IfModule mod_headers.c>
   Header merge Vary Accept-Encoding
+  <FilesMatch "\.[0-9a-f]{16}\.xvz$">
+    Header set Cache-Control "public, max-age=31536000, immutable"
+  </FilesMatch>
 
   <FilesMatch "\.(bin|xvt|json|geojson)(?:\.br)?$">
     Header set Cache-Control "public, max-age=3600" env=!xcbenz_live_no_cache

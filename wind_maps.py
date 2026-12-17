@@ -10,6 +10,8 @@ from typing import Callable
 import numpy as np
 from scipy.spatial import Delaunay, cKDTree
 
+from forecast_zoom import write_zoom
+
 
 CACHE_DIR_WIND_MAPS = "cache_wind_maps"
 DEFAULT_CONFIG_PATH = "wind_maps_config.json"
@@ -334,9 +336,10 @@ class _VerticalWeights:
     fraction: np.ndarray
     valid: np.ndarray
 
-    def apply(self, values):
+    def apply(self, values, cols=None):
         vals = values[::-1] if self.reverse else values
-        cols = np.arange(vals.shape[1])
+        if cols is None:
+            cols = np.arange(vals.shape[1])
         v0 = vals[self.lower, cols]
         v1 = vals[self.lower + 1, cols]
         out = (v0 + self.fraction * (v1 - v0)).astype(np.float32, copy=False)
@@ -344,8 +347,9 @@ class _VerticalWeights:
         return out
 
 
-def _vertical_weights(heights, target_h):
-    reverse = np.nanmedian(heights[0] - heights[-1]) > 0
+def _vertical_weights(heights, target_h, reverse=None):
+    if reverse is None:
+        reverse = np.nanmedian(heights[0] - heights[-1]) > 0
     z = heights[::-1] if reverse else heights
     target = np.float32(target_h)
     z_min = z[0]
@@ -360,6 +364,18 @@ def _vertical_weights(heights, target_h):
     denom = z1 - z0
     frac = np.divide(target - z0, denom, out=np.zeros_like(z0, dtype=np.float32), where=denom != 0)
     return _VerticalWeights(reverse, idx0.astype(np.int32), frac, valid)
+
+
+def _agl_weights(heights, surface, target_h):
+    # Subtract terrain in bounded strips, preserving float32 arithmetic.
+    # Level order is global, even for a strip containing missing terrain.
+    reverse = np.nanmedian((heights[0] - surface) - (heights[-1] - surface)) > 0
+    pieces = []
+    for start in range(0, surface.size, 32768):
+        section = slice(start, start + 32768)
+        pieces.append(_vertical_weights(heights[:, section] - surface[section], target_h, reverse))
+    return _VerticalWeights(reverse, *(np.concatenate([getattr(piece, key) for piece in pieces])
+                                       for key in ("lower", "fraction", "valid")))
 
 
 def _interpolate_vertical(heights, values, target_h):
@@ -444,8 +460,17 @@ class _SubsetWeights(_HorizontalWeights):
 class HorizontalMapGeometry:
     """Lazily prepare one interpolation geometry shared by all map products."""
 
-    def __init__(self, config):
+    def __init__(self, config, *, zoom_model=None):
         self.config = config
+        # The extra tier only applies to the published common domain.
+        self.zoom = (
+            zoom_model in ("ch1", "ch2")
+            and os.getenv("ENABLE_FORECAST_ZOOM", "true").lower() == "true"
+            and isinstance(config, WindMapConfig)
+            and config.grid_spacing_deg == 0.02
+            and config.crop == {"lon_min": 0.8, "lon_max": 16.4, "lat_min": 42.4, "lat_max": 50.0}
+        )
+        self.zoom_factor = 2 if self.zoom and zoom_model == "ch1" else 1
         self.source_shape = None
         self.source_indices = None
         self.target_lat = None
@@ -478,11 +503,13 @@ class HorizontalMapGeometry:
         if source_indices.size < 3:
             raise ValueError("not enough source points inside map crop")
 
-        target_lat, target_lon = _regular_crop_grid(crop, self.config.grid_spacing_deg)
+        factor = self.zoom_factor
+        target_lat, target_lon = _regular_crop_grid(crop, self.config.grid_spacing_deg / factor)
         self.source_shape = lat.shape
         self.source_indices = source_indices
-        self.target_lat = target_lat
-        self.target_lon = target_lon
+        # Keep the existing axes for published whole-grid metadata.
+        self.target_lat = target_lat[::factor, ::factor]
+        self.target_lon = target_lon[::factor, ::factor]
         self.weights = _HorizontalWeights(
             lon[source_indices],
             lat[source_indices],
@@ -533,6 +560,7 @@ class WindMapAccumulator:
         self.surface_height = None
         self.weights = None
         self.horizontal_geometry = horizontal_geometry or HorizontalMapGeometry(config)
+        self.zoom_wind = self.horizontal_geometry.zoom and self.web_grid_stride == 2
         self.direct_steps = {level.name: [] for level in config.enabled_levels}
         self.direct_byte_count = 0
 
@@ -549,9 +577,16 @@ class WindMapAccumulator:
 
         hhl = fields["HHL"].squeeze()
         hhl_values = _level_cell_values(hhl, spatial_dim)
-        hhl_values = hhl_values[:, geometry.source_indices]
-        self.heights_full = ((hhl_values[:-1] + hhl_values[1:]) * 0.5).astype(np.float32)
-        self.surface_height = hhl_values[-1].astype(np.float32)
+        # Keep a single height array. Build each row from neighbouring
+        # half-levels without materialising a second native 81-level cube.
+        self.heights_full = np.empty((len(hhl_values) - 1, len(geometry.source_indices)), dtype=np.float32)
+        previous = hhl_values[0, geometry.source_indices]
+        for row, values in zip(self.heights_full, hhl_values[1:]):
+            current = values[geometry.source_indices]
+            np.add(previous, current, out=row)
+            row *= 0.5
+            previous = current
+        self.surface_height = previous
         self.source_indices = geometry.source_indices
         self.target_lat = geometry.target_lat
         self.target_lon = geometry.target_lon
@@ -586,14 +621,15 @@ class WindMapAccumulator:
                 # The full target grid stays available to other map products.
                 self._output_weights = self.weights
                 self._wind_sources = self.source_indices
-                if self.web_grid_stride > 1:
-                    self._output_weights = _SubsetWeights(self.weights, self.web_grid_stride)
+                self._compute_stride = 1 if self.zoom_wind else self.web_grid_stride * self.horizontal_geometry.zoom_factor
+                if self._compute_stride > 1:
+                    self._output_weights = _SubsetWeights(self.weights, self._compute_stride)
                     self._wind_sources = self.source_indices[self._output_weights.source_indices]
             spatial_dim, _, _ = _lat_lon_coord(fields["U"].squeeze())
             u_all = _level_cell_values(fields["U"], spatial_dim, expected_levels=self.heights_full.shape[0])
             v_all = _level_cell_values(fields["V"], spatial_dim, expected_levels=self.heights_full.shape[0])
-            u_source = u_all[:, self._wind_sources]
-            v_source = v_all[:, self._wind_sources]
+            # Gather only the two vertical neighbours per point. Copying all
+            # 80 U/V levels here would duplicate hundreds of MiB per worker.
             u10_source = v10_source = None
             if "U_10M" in fields and "V_10M" in fields:
                 u10_source = _single_level_values(fields["U_10M"], spatial_dim)[self._wind_sources]
@@ -609,14 +645,15 @@ class WindMapAccumulator:
                 else:
                     key = (level.type, level.h)
                     if key not in self._vertical:
-                        subset = self._output_weights.source_indices if self.web_grid_stride > 1 else slice(None)
+                        subset = self._output_weights.source_indices if self._compute_stride > 1 else slice(None)
                         heights = self.heights_full[:, subset]
                         if level.type == "AGL":
-                            heights = heights - self.surface_height[subset]
-                        self._vertical[key] = _vertical_weights(heights, level.h)
+                            self._vertical[key] = _agl_weights(heights, self.surface_height[subset], level.h)
+                        else:
+                            self._vertical[key] = _vertical_weights(heights, level.h)
                     vertical = self._vertical[key]
-                    u_target = self._output_weights.apply(vertical.apply(u_source))
-                    v_target = self._output_weights.apply(vertical.apply(v_source))
+                    u_target = self._output_weights.apply(vertical.apply(u_all, self._wind_sources))
+                    v_target = self._output_weights.apply(vertical.apply(v_all, self._wind_sources))
                 self._write_direct_step(level, horizon, valid_time, u_target, v_target)
             return True
         except Exception as exc:
@@ -695,7 +732,6 @@ class WindMapAccumulator:
         return decoded
 
     def _encode_web_component(self, values):
-        values = np.asarray(values, dtype=float)
         values = self._packed_wind_values(values)
         scaled = np.rint(values / WIND_WEB_SCALE_FACTOR)
         missing = ~np.isfinite(scaled)
@@ -730,6 +766,12 @@ class WindMapAccumulator:
 
         u_raw = self._encode_web_component(u_values)
         v_raw = self._encode_web_component(v_values)
+        zoom = {}
+        if self.zoom_wind:
+            stride = self.horizontal_geometry.zoom_factor * self.web_grid_stride
+            zoom = write_zoom(os.path.join(steps_dir, f"{step_label}.bin"), self.model,
+                              {"wind_uv": np.stack((u_raw, v_raw), axis=-1).tobytes()})
+            u_raw, v_raw = u_raw[::stride, ::stride], v_raw[::stride, ::stride]
         binary_format = self._direct_binary_format()
         if binary_format == WIND_PLANAR_DELTA_FORMAT:
             payload_bytes = encode_planar_delta_int8_uv(u_raw, v_raw)
@@ -751,6 +793,7 @@ class WindMapAccumulator:
             "valid_time": valid_time.isoformat(),
             "path": step_path.replace(os.sep, "/"),
             "byte_length": int(os.path.getsize(step_path)),
+            **zoom,
             **self._wind_step_summary(u_raw, v_raw),
         }
         self.direct_steps[level.name].append(step)

@@ -5,6 +5,7 @@ import shutil
 
 import numpy as np
 
+from forecast_zoom import write_zoom
 from wind_maps import HorizontalMapGeometry, _lat_lon_coord
 
 
@@ -168,6 +169,8 @@ class CloudMapAccumulator:
             if not self.prepared:
                 self._prepare(sample_field)
 
+            zoom_channels = {}
+            stride = self.horizontal_geometry.zoom_factor
             for layer, layer_config in CLOUD_LAYERS.items():
                 source_name = layer_config["param"]
                 if source_name not in values_by_source:
@@ -175,6 +178,10 @@ class CloudMapAccumulator:
 
                 cloud_cover = np.clip(self._map_source(values_by_source[source_name]), 0.0, 100.0)
                 codes = quantize_cloud_cover_codes(cloud_cover)
+                if stride > 1:
+                    zoom_channels[f"cloud_{layer}"] = codes.tobytes()
+                    cloud_cover = cloud_cover[::stride, ::stride]
+                    codes = codes[::stride, ::stride]
                 packed = pack_cloud_codes(codes)
                 step_label = f"H{int(horizon):03d}" if self.model == "ch2" else f"H{int(horizon):02d}"
                 output_dir = os.path.join(self.out_root, self.model, self.run_tag, layer)
@@ -203,6 +210,13 @@ class CloudMapAccumulator:
                     }
                 )
                 wrote_any = True
+            if len(zoom_channels) == len(CLOUD_LAYERS):
+                # One four-channel package serves the stack and all individual layers.
+                total = self.steps["total"][-1]
+                zoom = write_zoom(total["path"], self.model, zoom_channels)
+                total.update(zoom)
+                for layer in ("low", "mid", "high"):
+                    self.steps[layer][-1]["cloud_zoom_v1"] = zoom["zoom_v1"]
             return wrote_any
         except Exception as exc:
             self.log(f"Cloud maps {self.model}: H+{horizon:03d} failed: {exc}", "WARNING")

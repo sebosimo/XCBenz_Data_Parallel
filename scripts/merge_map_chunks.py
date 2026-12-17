@@ -8,6 +8,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from forecast_zoom import copy_zoom
+
 CHUNK_ROOT = Path("map_chunks")
 WIND_WEB_ROOT = Path("cache_wind_maps")
 SUNSHINE_ROOT = Path("cache_sunshine_maps")
@@ -111,6 +116,7 @@ def merge_split_binary_group(
             target_path = steps_dir / f"{step_name}.bin"
             target_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source_path, target_path)
+            copy_zoom(step, source_path, target_path)
             output_step = dict(step)
             output_step["path"] = target_path.as_posix()
             output_step["byte_length"] = int(target_path.stat().st_size)

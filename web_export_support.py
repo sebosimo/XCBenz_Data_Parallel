@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from forecast_zoom import copy_zoom
 from compact_product_manifest import COMPACT_PRODUCT_MANIFEST_FILENAME, write_compact_product_manifest
 
 
@@ -180,6 +181,7 @@ def export_split_binary_product(
         step_path = steps_dir / f"{step_label}.bin"
         step_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source_path, step_path)
+        copy_zoom(source_step, source_path, step_path)
         output_step = dict(source_step)
         output_step.pop("path", None)
         output_step["url"] = path_url(step_path)

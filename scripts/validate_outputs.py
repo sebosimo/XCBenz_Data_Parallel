@@ -29,6 +29,7 @@ from pipeline_orchestration.forecast_completeness import (
     profile_run_errors,
     step_labels,
 )
+from forecast_zoom import validate_zoom, zoom_path
 from forecast_retention import manifest_run_tags
 from wind_directions import validate_publication as validate_wind_directions
 from web_export_support import load_json as load_web_json, resolve_publication_url
@@ -151,6 +152,16 @@ def validate_map_encodings() -> tuple[int, int, int, int, int]:
         raise ValueError("no Sun+Rain map metadata found")
     if not cloud_metadata:
         raise ValueError("no cloud map metadata found")
+
+    for metadata_path in wind_metadata + cloud_metadata + rain_metadata + sunrain_metadata:
+        for step in load_json(metadata_path).get("steps", []):
+            if "zoom_v1" in step:
+                path = zoom_path(Path(step["url"]), step["zoom_v1"])
+                validate_zoom(path, step["zoom_v1"])
+            if "cloud_zoom_v1" in step:
+                total = metadata_path.parent.parent / "total" / "steps" / (step["step"] + ".bin")
+                if not zoom_path(total, step["cloud_zoom_v1"]).is_file():
+                    raise ValueError(f"{metadata_path} references a missing cloud zoom package")
 
     for metadata_path in wind_metadata:
         encoding = load_json(metadata_path).get("encoding") or {}

@@ -113,7 +113,8 @@ class SunshineMapAccumulator:
         if source_name not in values_by_source:
             return np.full(self.target_lat.shape, np.nan, dtype=np.float32)
         values = np.asarray(values_by_source[source_name], dtype=np.float32).ravel()
-        return self.weights.apply(values[self.source_indices])
+        stride = self.horizontal_geometry.zoom_factor
+        return self.weights.apply(values[self.source_indices])[::stride, ::stride]
 
     def append(self, sample_field, values_by_source, horizon, ref_time):
         if horizon % self.config.horizon_stride != 0:

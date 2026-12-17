@@ -385,7 +385,7 @@ def execute_fetch(runtime: FetchRuntime, startup: FetchStartupConfig) -> None:
                 log(f"Regional column capture could not start for {model} {tag}: {exc}", "WARNING")
 
         horizontal_geometry = (
-            HorizontalMapGeometry(wind_config)
+            HorizontalMapGeometry(wind_config, zoom_model=model)
             if wind_config is not None and any(enabled.values())
             else None
         )

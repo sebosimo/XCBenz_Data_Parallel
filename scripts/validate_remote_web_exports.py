@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -323,6 +324,16 @@ def validate_map_product(manifest: dict[str, Any], product: str) -> tuple[str, b
     actual = int(content_length) if content_length else len(payload.data)
     if expected and actual != expected:
         raise ValidationError(f"{step_url} byte length is {actual}, expected {expected}")
+    if step.get("zoom_v1"):
+        digest = step["zoom_v1"]
+        zoom_url = step_url.removesuffix(".bin") + f".{digest[:16]}.xvz"
+        size = 8 + 40 * (70 if model_key == "icon-ch1" else 20)
+        index = fetch(zoom_url, max_bytes=size, extra_headers={"Accept-Encoding": "br"})
+        if (hashlib.sha256(index.data).hexdigest() != digest
+                or not index.headers.get("Content-Range", "").startswith(f"bytes 0-{size - 1}/")
+                or "content-range" not in index.headers.get("Access-Control-Expose-Headers", "").lower()
+                or index.headers.get("Content-Encoding")):
+            raise ValidationError(f"{zoom_url} returned an invalid zoom range")
     log(f"{product} OK: {model_key}/{run_key}/{level_key}/{step.get('step')} bytes={actual}")
     return step_url, payload.data
 

@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from forecast_zoom import copy_zoom
 from compact_manifest import COMPACT_MANIFEST_FILENAME, build_compact_manifest
 from compact_product_manifest import COMPACT_PRODUCT_MANIFEST_FILENAME, write_compact_product_manifest
 from pipeline_orchestration.job_plan import profile_chunk_ids
@@ -397,6 +399,7 @@ def export_direct_wind_level(
         step_path = steps_dir / f"{step_label}.bin"
         step_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source_step_path, step_path)
+        copy_zoom(source_step, source_step_path, step_path)
 
         output_step = dict(source_step)
         output_step.pop("path", None)
