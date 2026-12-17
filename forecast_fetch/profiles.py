@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
+import json
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -37,15 +41,49 @@ def location_indices(sample: Any, locations: dict[str, dict[str, Any]]) -> dict[
     latitude_name, longitude_name = _field_lat_lon_names(sample)
     latitudes = sample[latitude_name].values
     longitudes = sample[longitude_name].values
-    return {
-        name: int(
-            np.argmin(
-                (latitudes - coordinates["lat"]) ** 2
-                + (longitudes - coordinates["lon"]) ** 2
-            )
-        )
+    # Reuse the exact argmin results, including the first index on ties.
+    # Preserve the caller's ordering when constructing PreselectedPointProfiles.
+    state = os.getenv("XCBENZ_MODEL_REUSE_STATE_DIR")
+    if state:
+        digest = hashlib.sha256(b"nearest-v1")
+        for values in (latitudes, longitudes):
+            digest.update(repr((values.dtype.str, values.shape)).encode())
+            digest.update(np.ascontiguousarray(values).view(np.uint8))
+        points = [(name, float(pos["lat"]), float(pos["lon"])) for name, pos in locations.items()]
+        digest.update(json.dumps(points, separators=(",", ":")).encode())
+        key = digest.hexdigest()
+        directory = Path(state) / "points"
+        cache = directory / f"{key}.json"
+        try:
+            stored = json.loads(cache.read_bytes())
+            indices = stored["indices"]
+            if (isinstance(indices, list) and len(indices) == len(locations)
+                    and all(type(i) is int and 0 <= i < latitudes.size for i in indices)
+                    and stored["digest"] == _indices_digest(key, indices)):
+                return dict(zip(locations, indices))
+        except (OSError, KeyError, ValueError, TypeError):
+            pass
+
+    result = {
+        name: int(np.argmin((latitudes - coordinates["lat"]) ** 2
+                            + (longitudes - coordinates["lon"]) ** 2))
         for name, coordinates in locations.items()
     }
+    if state:
+        indices = list(result.values())
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=directory) as tmp:
+                candidate = Path(tmp) / cache.name
+                candidate.write_text(json.dumps({"indices": indices, "digest": _indices_digest(key, indices)}))
+                os.replace(candidate, cache)
+        except OSError:
+            pass  # Disposable cache. A read-only state directory must still work.
+    return result
+
+
+def _indices_digest(key, indices):
+    return hashlib.sha256((key + json.dumps(indices)).encode()).hexdigest()
 
 
 @dataclass(frozen=True)

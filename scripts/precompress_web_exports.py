@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Iterator
@@ -181,11 +182,7 @@ def _compress_with_python_brotli(
 ) -> tuple[int, int, int, int]:
     mod = _python_brotli_module()
     assert mod is not None
-    compressed_files = 0
-    skipped_incompressible = 0
-    source_bytes = 0
-    compressed_bytes = 0
-    for path in paths:
+    def compress(path):
         raw = path.read_bytes()
         mode = mod.MODE_TEXT if path.suffix.lower() in TEXT_EXTENSIONS else mod.MODE_GENERIC
         encoded = mod.compress(raw, mode=mode, quality=quality)
@@ -194,13 +191,20 @@ def _compress_with_python_brotli(
         sidecar = Path(f"{path}.br")
         if len(encoded) < int(len(raw) * MIN_SAVINGS_RATIO):
             _write_sidecar_atomic(sidecar, encoded)
-            compressed_files += 1
-            source_bytes += len(raw)
-            compressed_bytes += len(encoded)
-        else:
-            sidecar.unlink(missing_ok=True)
-            skipped_incompressible += 1
-    return compressed_files, skipped_incompressible, source_bytes, compressed_bytes
+            return 1, 0, len(raw), len(encoded)
+        sidecar.unlink(missing_ok=True)
+        return 0, 1, 0, 0
+
+    # Limit concurrent buffers and pending futures. Propagate encoding and
+    # round-trip failures before the publisher can see the candidate.
+    workers = min(4, max(1, int(os.getenv("XCBENZ_BROTLI_WORKERS", "3"))))
+    totals = [0, 0, 0, 0]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for i in range(0, len(paths), 128):
+            for counts in pool.map(compress, paths[i:i + 128]):
+                for j, count in enumerate(counts):
+                    totals[j] += count
+    return tuple(totals)
 
 
 def _compress_with_brotli_cli(

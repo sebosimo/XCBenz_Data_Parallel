@@ -744,12 +744,13 @@ def execute_fetch(runtime: FetchRuntime, startup: FetchStartupConfig) -> None:
 
             if regional is not None:
                 try:
-                    regional_fields = {
+                    # Do not keep HHL and both full wind cubes in a loop local
+                    # while the next horizon is being decoded.
+                    regional.append(horizon, {
                         key: value
                         for key, value in fields.items()
                         if not isinstance(value, PreselectedPointProfiles)
-                    }
-                    regional.append(horizon, regional_fields, regional_radiation)
+                    }, regional_radiation)
                 except Exception as exc:
                     log(f"Regional column capture failed for {model} {tag} H{horizon:03d}: {exc}", "WARNING")
                     regional = None
@@ -850,8 +851,8 @@ def execute_fetch(runtime: FetchRuntime, startup: FetchStartupConfig) -> None:
             downloaded_radiation.clear()
             downloaded_all.clear()
             sample_field = None
-            rain_sample_field = None
-            cloud_sample_field = None
+            rain_sample_field = rain_data = None
+            cloud_sample_field = cloud_data = None
             raw_data = None
             previous_raw = None
             deaccumulated = None

@@ -30,6 +30,22 @@ def _make_headers(pairs: list[tuple[str, str]]) -> Message:
 
 
 class PrecompressWebExportsTests(unittest.TestCase):
+    @unittest.skipUnless(detect_brotli_encoder() == "python-brotli", "requires Python Brotli")
+    def test_parallel_compression_preserves_bytes_and_counts(self):
+        from scripts.precompress_web_exports import _compress_with_python_brotli
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / f"{i}.json" for i in range(132)]
+            for p in paths:
+                p.write_bytes(p.name.encode() * 500)
+            with mock.patch.dict(os.environ, {"XCBENZ_BROTLI_WORKERS": "1"}):
+                reference = _compress_with_python_brotli(paths, quality=5, verify=True)
+            sidecars = [Path(f"{p}.br") for p in paths]
+            expected = [p.read_bytes() for p in sidecars]
+            with mock.patch.dict(os.environ, {"XCBENZ_BROTLI_WORKERS": "3"}):
+                actual = _compress_with_python_brotli(paths, quality=5, verify=True)
+            self.assertEqual(reference, actual)
+            self.assertEqual(expected, [p.read_bytes() for p in sidecars])
+
     def test_precompresses_forecast_artifacts_skips_range_profiles_and_live_subtrees(self) -> None:
         encoder = detect_brotli_encoder()
         self.assertIsNotNone(encoder, "Expected at least one Brotli encoder (node, brotli CLI, or python brotli)")

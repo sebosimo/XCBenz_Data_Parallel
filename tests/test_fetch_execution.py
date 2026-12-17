@@ -566,10 +566,18 @@ class FetchExecutionTests(unittest.TestCase):
                             return {}
                         return {variable: f"/synthetic/{variable}.grib2" for variable in variables}
 
+                    import weakref
+                    wind_refs = []
+
                     def decode(downloaded, **kwargs):
                         if kwargs.get("owner") == "primary":
                             batches.append(tuple(downloaded))
-                        return ({variable: fields[variable] for variable in downloaded}, bool(downloaded))
+                            if kwargs["horizon"] > 0 and wind_refs:
+                                self.assertIsNone(wind_refs[0](), "prior wind cube retained")
+                        decoded = {v: fields[v].copy() for v in downloaded}
+                        if "U" in decoded:
+                            wind_refs.append(weakref.ref(decoded["U"]))
+                        return decoded, bool(downloaded)
 
                     startup = FetchStartupConfig(
                         model="ch1",
@@ -622,7 +630,7 @@ class FetchExecutionTests(unittest.TestCase):
                             k for k in flds if k in ("T", "P", "QV", "U", "V")
                         )
 
-                    capture.append.side_effect = record_regional
+                    capture.append = record_regional
                     with ExitStack() as stack:
                         stack.enter_context(mock.patch.object(execution, "_decode_fields", side_effect=decode))
                         stack.enter_context(
