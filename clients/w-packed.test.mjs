@@ -123,3 +123,50 @@ test('range metadata and corrupt tile blocks fail validation', async () => {
   const field = await openFrame(await loadForecast('http://example.test/', broken), 1, 100, broken);
   await assert.rejects(field.loadViewport([0, 0, 5.14, 2.58]), /checksum/);
 });
+
+test('online coalescing preserves verified tiles and shares concurrent viewport reads', async () => {
+  const { fetcher } = source();
+  const forecast = await loadForecast('http://example.test/', { fetcher });
+  const bbox = [0, 0, 5.14, 2.58];
+  const plain = await openSectionFrame(forecast, 1, 100, { fetcher });
+  const expected = await plain.loadViewport(bbox);
+  assert.equal(plain.metrics.requests, 7);
+  const field = await openSectionFrame(forecast, 1, 100, { fetcher, coalesce: true });
+  const [tiles, repeated] = await Promise.all([field.loadViewport(bbox), field.loadViewport(bbox)]);
+  assert.deepEqual(tiles, expected);
+  assert.deepEqual(repeated, expected);
+  assert.equal(field.metrics.requests, 2);
+  assert.equal(field.metrics.transferred_bytes, plain.metrics.transferred_bytes);
+});
+
+test('coalescing skips cached blocks and never includes gaps between rows', async () => {
+  const { fetcher, artifact } = source();
+  const forecast = await loadForecast('http://example.test/', { fetcher });
+  const field = await openSectionFrame(forecast, 1, 100, { fetcher, coalesce: true });
+  await field.loadTile(field.directory.tiles[1]);
+  const tiles = await field.loadViewport([0, 0, 4, 2.58]);
+  assert.deepEqual(tiles.map(t => [t.x, t.y]), [[0, 0], [256, 0], [0, 256], [256, 256]]);
+  assert.equal(field.metrics.requests, 4);
+  assert.equal(field.metrics.transferred_bytes, 16 + artifact.directory.bytes + tiles.reduce((n, t) => n + t.block.bytes, 0));
+});
+
+test('coalesced reads verify each block and retry a failed block on its own', async () => {
+  const good = source(), broken = source({ corrupt: true });
+  const forecast = await loadForecast('http://example.test/', good);
+  let reader = broken.fetcher;
+  const field = await openSectionFrame(forecast, 1, 100, { fetcher: (...args) => reader(...args), coalesce: true });
+  await assert.rejects(field.loadViewport([0, 0, 5.14, 2.58]), /checksum/);
+  reader = good.fetcher;
+  const tiles = await field.loadViewport([0, 0, 5.14, 2.58]);
+  assert.equal(tiles.length, 6);
+  assert.equal(field.metrics.requests, 3);
+});
+
+test('online coalescing reuses a full package when the origin ignores Range', async () => {
+  const { fetcher, artifact } = source({ ignoreRanges: true });
+  const forecast = await loadForecast('http://example.test/', { fetcher });
+  const field = await openSectionFrame(forecast, 1, 100, { fetcher, coalesce: true });
+  assert.equal((await field.loadViewport([0, 0, 5.14, 2.58])).length, 6);
+  assert.equal(field.metrics.requests, 1);
+  assert.equal(field.metrics.transferred_bytes, artifact.bytes);
+});

@@ -45,7 +45,7 @@ export function openSectionFrame(forecast, horizon, altitude, options = {}) {
   return openFrame(forecast, horizon, altitude, { ...options, includeOverview: false });
 }
 
-export async function openFrame(forecast, horizon, altitude, { fetcher = fetch, signal, includeOverview = true } = {}) {
+export async function openFrame(forecast, horizon, altitude, { fetcher = fetch, signal, includeOverview = true, coalesce = false } = {}) {
   check(forecast.manifest.schema === 'xcbenz.w.v2', 'schema');
   const frame = forecast.manifest.frames.find(f => f.horizon_hours === horizon && f.altitude_m === altitude);
   check(frame, 'unavailable time or altitude');
@@ -105,17 +105,23 @@ export async function openFrame(forecast, horizon, altitude, { fetcher = fetch, 
   }
   check(tileIndex === directory.tiles.length, 'extra tiles');
   const cache = new Map();
-  async function load(block) {
+  async function load(block, group) {
     if (!cache.has(block.offset)) {
       const promise = (async () => {
         const start = body + block.offset;
-        const data = start + block.bytes <= prefix.length ? prefix.slice(start, start + block.bytes) : await range(start, start + block.bytes - 1);
+        let data;
+        if (group) {
+          const offset = block.offset - group.offset;
+          data = (await group.bytes).subarray(offset, offset + block.bytes);
+        } else {
+          data = start + block.bytes <= prefix.length ? prefix.slice(start, start + block.bytes) : await range(start, start + block.bytes - 1);
+        }
         await hash(data, block.sha256);
         return decode(data, block);
       })();
       cache.set(block.offset, promise);
       if (cache.size > 32) cache.delete(cache.keys().next().value);
-      promise.catch(() => cache.delete(block.offset));
+      promise.catch(() => { if (cache.get(block.offset) === promise) cache.delete(block.offset); });
     }
     return cache.get(block.offset);
   }
@@ -155,7 +161,27 @@ export async function openFrame(forecast, horizon, altitude, { fetcher = fetch, 
     const workers = Array.from({ length: Math.min(4, Math.max(1, concurrency), pending.length) }, async () => {
       while (next < pending.length) {
         const i = next++;
-        output[i] = await loadTile(pending[i]);
+        const first = pending[i].block;
+        // Exact-range offline caches need separate blocks. Online, bound both
+        // each response and its decode batch (up to 6 tiles per worker,
+        // each at most 258 × 258 int16 samples including the halo).
+        let end = first.offset + first.bytes;
+        if (coalesce && !whole && !cache.has(first.offset)) {
+          while (next < pending.length && next - i < 6) {
+            const block = pending[next].block;
+            if (block.offset !== end || cache.has(block.offset) || end + block.bytes - first.offset > 320 * 1024) break;
+            end += block.bytes;
+            next++;
+          }
+        }
+        if (next === i + 1) {
+          output[i] = await loadTile(pending[i]);
+          continue;
+        }
+        const group = { offset: first.offset, bytes: range(body + first.offset, body + end - 1) };
+        await Promise.all(pending.slice(i, next).map(async (tile, j) => {
+          output[i + j] = { ...tile, ...await load(tile.block, group) };
+        }));
       }
     });
     await Promise.all(workers);
