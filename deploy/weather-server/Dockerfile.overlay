@@ -2,6 +2,12 @@
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 COPY value_tiles.py wind_maps.py wind_directions.py /app/
+COPY forecast_zoom.py cloud_maps.py rain_maps.py sunrain_maps.py sunshine_maps.py /app/
+COPY generate_web_exports.py web_export_support.py /app/
+COPY deploy/infomaniak-data.htaccess /app/deploy/infomaniak-data.htaccess
+COPY clients/ /app/clients/
+COPY tests/test_forecast_zoom.py /app/tests/test_forecast_zoom.py
+COPY tests/fixtures/zoom_wind_ch1.xvz /app/tests/fixtures/zoom_wind_ch1.xvz
 COPY forecast_fetch/ /app/forecast_fetch/
 COPY pipeline_orchestration/ /app/pipeline_orchestration/
 COPY scripts/ /app/scripts/
