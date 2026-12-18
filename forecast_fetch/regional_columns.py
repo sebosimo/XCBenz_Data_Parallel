@@ -391,6 +391,9 @@ class RegionalColumns:
                     if name == "P" and fields[name].attrs.get("units") != "Pa":
                         raise ValueError("native pressure must be in Pa")
                     self._reduce_profile(values, self.env[step, :, i], pressure=name == "P")
+                    # Packed wind fields materialize here. Release one dense
+                    # cube before decoding the next (350 MiB on CH1).
+                    del values
         if radiation and self.needs_radiation(horizon):
             size = len(self.ids) * BANDS
             for i, name in enumerate(RADIATION_FIELDS):

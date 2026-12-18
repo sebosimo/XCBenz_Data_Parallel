@@ -58,6 +58,10 @@ def generation_identities(
     Diagnostics contain component digests, never private environment values.
     """
     sources = set(repo.glob("*.py"))
+    for name in ("wind_kernels.c", "_wind_kernels.so"):
+        kernel = repo / "forecast_fetch" / name
+        if kernel.is_file():
+            sources.add(kernel)
     for directory in ("forecast_fetch", "pipeline_orchestration", "scripts"):
         sources.update((repo / directory).rglob("*.py"))
     for name in ("locations.json", "requirements.txt", "pyproject.toml", "uv.lock"):

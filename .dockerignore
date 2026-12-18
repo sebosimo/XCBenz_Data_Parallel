@@ -18,3 +18,5 @@ web_profile_chunks
 data
 dist
 build
+
+*.so

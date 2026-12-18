@@ -14,3 +14,5 @@ static_data/*.grib2
 web_exports/
 web_exports_staging/
 web_profile_chunks/
+
+/forecast_fetch/_wind_kernels.so
