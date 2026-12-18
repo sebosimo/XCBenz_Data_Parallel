@@ -119,7 +119,7 @@ def _validate_model_run(model: str, run: str) -> None:
         raise ValueError("invalid model reuse identity")
 
 
-def _hash_inventory_entry(path: Path, root: Path) -> tuple[str, list]:
+def _hash_inventory_entry(path: str) -> list:
     before = os.lstat(path)
     if not stat.S_ISREG(before.st_mode):
         raise ValueError("model reuse does not accept symlinks")
@@ -131,9 +131,14 @@ def _hash_inventory_entry(path: Path, root: Path) -> tuple[str, list]:
             raise ValueError("model reuse does not accept symlinks") from exc
         raise
     digest = hashlib.sha256()
-    with os.fdopen(fd, "rb") as stream:
-        while chunk := stream.read(1024 * 1024):
+    try:
+        # Most files are small tiles. Avoid creating a Python file wrapper
+        # and a MiB-sized buffer per tile, but always read through EOF.
+        block_size = min(before.st_size + 1, 256 * 1024)
+        while chunk := os.read(fd, block_size):
             digest.update(chunk)
+    finally:
+        os.close(fd)
     after = os.lstat(path)
     if stat.S_ISLNK(after.st_mode):
         raise ValueError("model reuse does not accept symlinks")
@@ -141,11 +146,11 @@ def _hash_inventory_entry(path: Path, root: Path) -> tuple[str, list]:
         "st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns",
     )):
         raise ValueError("model output changed during verification")
-    return path.relative_to(root).as_posix(), [before.st_size, digest.hexdigest()]
+    return [before.st_size, digest.hexdigest()]
 
 
 def _hash_batch(root: Path, keys: list[str]) -> dict:
-    return dict(_hash_inventory_entry(root / name, root) for name in keys)
+    return {key: _hash_inventory_entry(os.path.join(root, key)) for key in keys}
 
 
 def _inventory(root: Path, model: str, run: str) -> dict:
@@ -153,7 +158,8 @@ def _inventory(root: Path, model: str, run: str) -> dict:
     resolved_root = root.resolve()
     candidates: list[str] = []
     for product in PRODUCT_ROOTS:
-        directory = root / product / f"icon-{model}" / run
+        prefix = f"{product}/icon-{model}/{run}"
+        directory = root / prefix
         if not directory.exists():
             if product in REQUIRED_ROOTS:
                 raise ValueError(f"missing model product: {product}")
@@ -161,16 +167,20 @@ def _inventory(root: Path, model: str, run: str) -> dict:
         if directory.is_symlink() or not directory.resolve().is_relative_to(resolved_root):
             raise ValueError("model reuse directory escapes export root")
         files = 0
-        pending = [directory]
+        # Carry the relative key from scandir through hashing. Reconstructing
+        # it twice per file with Path.relative_to dominates large inventories.
+        pending = [prefix]
         while pending:
-            with os.scandir(pending.pop()) as entries:
+            relative = pending.pop()
+            with os.scandir(root / relative) as entries:
                 for entry in entries:
+                    key = f"{relative}/{entry.name}"
                     if entry.is_dir(follow_symlinks=False):
-                        pending.append(entry.path)
+                        pending.append(key)
                         continue
                     if not entry.is_file(follow_symlinks=False):
                         raise ValueError("model reuse does not accept symlinks or special files")
-                    candidates.append(Path(entry.path).relative_to(root).as_posix())
+                    candidates.append(key)
                     files += 1
                     if len(candidates) > MAX_FILES:
                         raise ValueError("model reuse inventory exceeds its file budget")

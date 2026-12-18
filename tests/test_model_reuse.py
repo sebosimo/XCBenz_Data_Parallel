@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -41,6 +42,24 @@ class ModelReuseTests(unittest.TestCase):
 
     def record(self):
         self.store.record_validated("ch2", RUN, "generator-v1", self.manifest)
+
+    def test_nested_inventory_preserves_keys_and_reads_past_block_boundaries(self):
+        for name, payload in (("empty", b""), ("large", b"a" * (512 * 1024) + b"tail")):
+            key = f"wind_maps/icon-ch2/{RUN}/nested/level/{name}.bin"
+            path = self.web / key
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+            self.record()
+            receipt = self.store.load("ch2", RUN, "generator-v1")
+            self.assertEqual(receipt["files"][key], [len(payload), hashlib.sha256(payload).hexdigest()])
+        path.write_bytes(payload[:-1] + b"!")
+        self.assertIsNone(self.store.load("ch2", RUN, "generator-v1"))
+
+    def test_rejects_directory_symlink_below_product(self):
+        nested = self.web / "wind_maps/icon-ch2" / RUN / "nested"
+        nested.symlink_to(self.root, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            self.record()
 
     def test_unsampled_tile_must_match_generator_hash(self):
         revision = self.web / "value_tiles/v1/icon-ch2" / RUN / "revision"
