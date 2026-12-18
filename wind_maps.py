@@ -1,13 +1,18 @@
 import datetime
+import hashlib
+import io
 import json
-import os
 import math
+import os
 import shutil
+import tempfile
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
 
 import numpy as np
+import scipy
 from scipy.spatial import Delaunay, cKDTree
 
 from forecast_zoom import write_zoom
@@ -437,6 +442,67 @@ class _HorizontalWeights:
         return flat.reshape(self.output_shape).astype(np.float32, copy=False)
 
 
+_WEIGHT_ARRAYS = ("inside_mask", "inside_target", "vertices", "weights", "outside_target", "outside_source")
+
+
+def _load_horizontal_weights(cache, signature, target_lon):
+    # Limit reads before parsing even if an interrupted or corrupt file is present.
+    # Six uncompressed NPY entries use at most 33 bytes per target plus headers.
+    limit = 4096 + target_lon.size * 48
+    try:
+        with cache.open("rb") as stream:
+            expected = stream.read(signature.digest_size)
+            payload = stream.read(limit + 1)
+        check = signature.copy()
+        check.update(payload)
+        if len(payload) <= limit and check.digest() == expected:
+            with np.load(io.BytesIO(payload), allow_pickle=False) as arrays:
+                result = _HorizontalWeights.__new__(_HorizontalWeights)
+                result.output_shape = target_lon.shape
+                for name in _WEIGHT_ARRAYS:
+                    setattr(result, name, arrays[name])
+                return result
+    except (OSError, ValueError, KeyError, EOFError):
+        return None
+    return None
+
+
+def _horizontal_weights(model, source_lon, source_lat, target_lon, target_lat):
+    """Reuse only the exact Delaunay plan for this ordered pair of grids."""
+    state = os.getenv("XCBENZ_MODEL_REUSE_STATE_DIR")
+    grids = (source_lon, source_lat, target_lon, target_lat)
+    if not state or model not in ("ch1", "ch2"):
+        return _HorizontalWeights(*grids)
+
+    # Bump the schema when changing triangulation or nearest-neighbour policy.
+    signature = hashlib.sha256(f"horizontal-v1:{model}:{np.__version__}:{scipy.__version__}".encode())
+    for grid in grids:
+        signature.update(repr((grid.dtype.str, grid.shape)).encode())
+        signature.update(np.ascontiguousarray(grid).view(np.uint8))
+
+    # One replaceable file per model. The digest binds both inputs and payload.
+    cache = Path(state) / "geometry" / f"{model}.weights"
+    cached = _load_horizontal_weights(cache, signature, target_lon)
+    if cached is not None:
+        return cached
+
+    result = _HorizontalWeights(*grids)
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache.parent) as tmp:
+            candidate = Path(tmp) / cache.name
+            with io.BytesIO() as data:
+                np.savez(data, **{name: getattr(result, name) for name in _WEIGHT_ARRAYS})
+                signature.update(data.getbuffer())
+                with candidate.open("wb") as stream:
+                    stream.write(signature.digest())
+                    stream.write(data.getbuffer())
+            os.replace(candidate, cache)
+    except OSError:
+        pass  # The private state volume may be unavailable or read-only.
+    return result
+
+
 class _SubsetWeights(_HorizontalWeights):
     """Reuse the fine grid's triangles, retaining only coarse targets and sources."""
 
@@ -470,6 +536,7 @@ class HorizontalMapGeometry:
             and config.grid_spacing_deg == 0.02
             and config.crop == {"lon_min": 0.8, "lon_max": 16.4, "lat_min": 42.4, "lat_max": 50.0}
         )
+        self.model = zoom_model
         self.zoom_factor = 2 if self.zoom and zoom_model == "ch1" else 1
         self.source_shape = None
         self.source_indices = None
@@ -510,7 +577,8 @@ class HorizontalMapGeometry:
         # Keep the existing axes for published whole-grid metadata.
         self.target_lat = target_lat[::factor, ::factor]
         self.target_lon = target_lon[::factor, ::factor]
-        self.weights = _HorizontalWeights(
+        self.weights = _horizontal_weights(
+            self.model,
             lon[source_indices],
             lat[source_indices],
             target_lon,
