@@ -23,6 +23,7 @@ from wind_maps import HorizontalMapGeometry, WindMapAccumulator, cleanup_old_win
 from wind_directions import WindDirectionAccumulator
 
 from .config import FetchStartupConfig
+from .grib import load_field
 from .planning import ModelFetchPolicy, ProductSelection
 from .profiles import PreselectedPointProfiles, extract_point_profiles
 
@@ -82,15 +83,8 @@ def _decode_fields(
     any_success = False
     for variable, temporary_path in downloaded.items():
         try:
-            dataset = xr.open_dataset(
-                temporary_path,
-                engine="cfgrib",
-                backend_kwargs={"indexpath": ""},
-            )
-            data = dataset[next(iter(dataset.data_vars))].load()
-            data = _assign_grid_coordinates(data, grid)
-            decoded[variable] = data
-            dataset.close()
+            data = load_field(temporary_path, profile=variable in policy.profile_variables)
+            decoded[variable] = _assign_grid_coordinates(data, grid)
             any_success = True
         except Exception as exc:
             owner_label = "" if owner == "primary" else f"{owner.title()} "
