@@ -156,6 +156,11 @@ class ModelReuseTests(unittest.TestCase):
         self.assertIsNotNone(self.store.load("ch2", RUN, "generator-v1"))
 
     def test_identity_covers_code_locations_policy_and_static_assets(self):
+        native = self.root / "forecast_fetch"
+        native.mkdir()
+        kernels = [native / name for name in ("wind_kernels.c", "_wind_kernels.so")]
+        for path in kernels:
+            path.write_bytes(b"kernel")
         (self.root / "locations.json").write_text("{}")
         (self.root / "fetch_data.py").write_text("VERSION = 1")
         static = self.root / "static_data"
@@ -174,7 +179,7 @@ class ModelReuseTests(unittest.TestCase):
             }
             self.assertEqual(first, generation_identities(self.root, capture_env, {}))
             self.assertNotEqual(first, generation_identities(self.root, {**env, "WIND_MAP_GRID_STRIDE": "3"}, {}))
-            for path in (self.root / "fetch_data.py", self.root / "locations.json", static / "grid.grib2"):
+            for path in (self.root / "fetch_data.py", self.root / "locations.json", static / "grid.grib2", *kernels):
                 previous = path.read_bytes()
                 path.write_bytes(previous + b"changed")
                 self.assertNotEqual(first, generation_identities(self.root, env, {}))

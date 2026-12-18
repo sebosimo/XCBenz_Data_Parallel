@@ -135,6 +135,11 @@ def _height_profile(
         return np.arange(fallback_level_count, dtype=np.float32)
     hhl = fields["HHL"]
     spatial_dimension = hhl[latitude_name].dims[0]
+    if hhl.ndim == 2 and hhl.dims[1] == spatial_dimension and isinstance(hhl.data, np.ndarray):
+        # The static height field is already loaded. Avoid a separate xarray
+        # selection and compute for every location in every worker.
+        values = np.asarray(hhl.data[:, index], dtype=np.float32)
+        return ((values[:-1] + values[1:]) / 2.0).astype(np.float32)
     profile = hhl.squeeze().isel({spatial_dimension: index}).compute()
     values = np.asarray(profile.values, dtype=np.float32).ravel()
     return ((values[:-1] + values[1:]) / 2.0).astype(np.float32)

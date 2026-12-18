@@ -35,6 +35,11 @@ jobs:
           uv pip install -r requirements.txt
           uv run python -m eccodes selfcheck
 
+      - name: Build forecast worker interpolation kernels
+        run: |
+          sh deploy/weather-server/build_wind_kernels.sh
+          uv run python -c "from forecast_fetch.wind_kernels import LIB; assert LIB is not None"
+
       - name: Run unit and contract tests
         env:
           TEST_TMPDIR: ${{ runner.temp }}

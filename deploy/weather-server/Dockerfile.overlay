@@ -1,5 +1,12 @@
 # Only for releases with identical requirements and base runtime.
 ARG BASE_IMAGE
+FROM ${BASE_IMAGE} AS wind-builder
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev
+WORKDIR /build
+COPY forecast_fetch/wind_kernels.c forecast_fetch/
+COPY deploy/weather-server/build_wind_kernels.sh .
+RUN sh build_wind_kernels.sh
+
 FROM ${BASE_IMAGE}
 COPY value_tiles.py wind_maps.py wind_directions.py /app/
 COPY forecast_zoom.py cloud_maps.py rain_maps.py sunrain_maps.py sunshine_maps.py /app/
@@ -13,3 +20,7 @@ COPY pipeline_orchestration/ /app/pipeline_orchestration/
 COPY scripts/ /app/scripts/
 COPY w_forecast/ /app/w_forecast/
 COPY deploy/w-prototype/ /app/deploy/w-prototype/
+COPY tests/test_packed_profiles.py /app/tests/test_packed_profiles.py
+
+COPY --from=wind-builder /build/forecast_fetch/_wind_kernels.so /app/forecast_fetch/
+RUN python -c "from forecast_fetch.wind_kernels import LIB; assert LIB is not None"

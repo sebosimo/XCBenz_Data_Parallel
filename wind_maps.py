@@ -16,6 +16,8 @@ import scipy
 from scipy.spatial import Delaunay, cKDTree
 
 from forecast_zoom import write_zoom
+from forecast_fetch import wind_kernels
+from forecast_fetch.packed import PackedLevels, whole_profile
 
 
 CACHE_DIR_WIND_MAPS = "cache_wind_maps"
@@ -312,6 +314,10 @@ def _lat_lon_coord(data):
 
 
 def _level_cell_values(data, spatial_dim, expected_levels=None):
+    if expected_levels is not None:
+        packed = whole_profile(data, spatial_dim, expected_levels)
+        if packed is not None:
+            return packed
     arr = data.squeeze()
     if spatial_dim not in arr.dims:
         raise ValueError(f"spatial dimension {spatial_dim!r} not found in {arr.dims}")
@@ -342,6 +348,14 @@ class _VerticalWeights:
     valid: np.ndarray
 
     def apply(self, values, cols=None):
+        if isinstance(values, PackedLevels):
+            if cols is not None:
+                result = wind_kernels.gather(
+                    values, cols, self.lower, self.fraction, self.valid, self.reverse,
+                )
+                if result is not None:
+                    return result
+            values = np.asarray(values)
         vals = values[::-1] if self.reverse else values
         if cols is None:
             cols = np.arange(vals.shape[1])
@@ -435,8 +449,11 @@ class _HorizontalWeights:
     def apply(self, source_values):
         flat = np.full(self.output_shape[0] * self.output_shape[1], np.nan, dtype=np.float32)
         if self.inside_target.size:
-            vals = source_values[self.vertices]
-            flat[self.inside_target] = np.sum(vals * self.weights, axis=1, dtype=np.float32)
+            mapped = wind_kernels.triangles(source_values, self.vertices, self.weights)
+            if mapped is None:
+                vals = source_values[self.vertices]
+                mapped = np.sum(vals * self.weights, axis=1, dtype=np.float32)
+            flat[self.inside_target] = mapped
         if self.outside_target.size:
             flat[self.outside_target] = source_values[self.outside_source]
         return flat.reshape(self.output_shape).astype(np.float32, copy=False)
@@ -518,7 +535,7 @@ class _SubsetWeights(_HorizontalWeights):
         self.source_indices = np.unique(np.concatenate((vertices.ravel(), nearest)))
         self.inside_target = lookup[parent.inside_target[inside]]
         self.outside_target = lookup[parent.outside_target[outside]]
-        self.vertices = np.searchsorted(self.source_indices, vertices)
+        self.vertices = np.searchsorted(self.source_indices, vertices).astype(np.int32)
         self.outside_source = np.searchsorted(self.source_indices, nearest)
         self.weights = parent.weights[inside]
 
