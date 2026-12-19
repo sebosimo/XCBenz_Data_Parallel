@@ -16,11 +16,41 @@ from pipeline_orchestration.model_reuse import (
     generation_identities,
     merge_reused_profiles,
 )
+from pipeline_orchestration.static_grid_digest import static_grid_digest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import run_coding_server_pipeline as runner
 
 RUN = "20261107_0000"
+
+
+def constant_message(parameter=(0, 191, 2), *, hour=6, created=12, value=1, level=None):
+    """Single-cell GRIB2 with MeteoSwiss identification and local sections."""
+    discipline, category, number = parameter
+    header = bytes.fromhex("00000015 01 00d7 00ff 0f 01 01 07ea0c12") + bytes([hour, 0, 0])
+    header += bytes.fromhex("0105 0000001e 02 00fd 00")
+    header += bytes.fromhex("07ea0c120807") + bytes([created]) if created else bytes(7)
+    header += bytes.fromhex("00000000000000 0281 0001 0000 ffff")
+    grid = bytes.fromhex("00000023 03 00 00000001 0000 0065 0600000101 17643da2574959b644d254a3cd6e2bc0")
+    product = bytes.fromhex("00000025 04 0000 0001") + bytes([category, number])
+    product += bytes.fromhex("04008d0000000000000000010000000000ffffffffffffc0000b")
+    if level is not None:
+        product = bytes.fromhex("0000003d 04 0006 0001 0306") + product[11:22]
+        product += bytes.fromhex("9600") + level.to_bytes(4, "big") + bytes(33)
+    packing = bytes.fromhex("00000015 05 00000001 0000 00000000 0000 0000 10 00 00000006 06 ff 00000007 07")
+    body = header + grid + product + packing + value.to_bytes(2, "big") + b"7777"
+    return b"GRIB\xff\xff" + bytes([discipline, 2]) + (16 + len(body)).to_bytes(8, "big") + body
+
+
+def horizontal_grid(hour=6, other=1, lon=1, lat=1):
+    return (constant_message((2, 0, 28), hour=hour, value=other)
+            + constant_message((0, 191, 2), hour=hour, created=0, value=lon)
+            + constant_message((0, 191, 1), hour=hour, created=0, value=lat))
+
+
+def heights(hour=6, changed=None):
+    return b"".join(constant_message(hour=hour, level=i, value=2 if i == changed else 1)
+                    for i in range(1, 82))
 
 
 def write_outputs(root, model="ch2", run=RUN):
@@ -223,6 +253,84 @@ class ModelReuseTests(unittest.TestCase):
                     self.assertNotEqual(original[owner], missing[owner])
                     self.assertEqual(original[other], missing[other])
                     path.write_bytes(previous)
+
+    def test_grid_identity_reuses_only_equivalent_reference_inputs(self):
+        static = self.root / "static_data"
+        static.mkdir()
+        grid = static / "horizontal_constants_icon-ch2-eps.grib2"
+        vertical = static / "vertical_constants_icon-ch2-eps.grib2"
+
+        def identities():
+            return generation_identities(self.root, {}, {})
+
+        with mock.patch("importlib.metadata.distributions", return_value=[]):
+            grid.write_bytes(horizontal_grid())
+            vertical.write_bytes(heights())
+            before = identities()
+            self.store.record_validated("ch2", RUN, before["ch2"], self.manifest)
+            grid.write_bytes(horizontal_grid(hour=12, other=17))
+            vertical.write_bytes(heights(hour=12))
+            self.assertEqual(before, identities())
+            self.assertIsNotNone(self.store.load("ch2", RUN, identities()["ch2"]))
+            for path, data in ((grid, horizontal_grid(lon=2)), (grid, horizontal_grid(lat=2)),
+                               (vertical, heights(changed=1)), (vertical, heights(changed=81))):
+                saved = path.read_bytes()
+                path.write_bytes(data)
+                after = identities()
+                self.assertEqual(before["ch1"], after["ch1"])
+                self.assertIsNone(self.store.load("ch2", RUN, after["ch2"]))
+                path.write_bytes(saved)
+            other = static / "extra.grib2"
+            other.write_bytes(horizontal_grid())
+            before = identities()
+            other.write_bytes(horizontal_grid(other=2))
+            after = identities()
+            for model in before:
+                self.assertNotEqual(before[model], after[model])
+
+    def test_coordinate_digest_keeps_every_non_clock_byte(self):
+        path = self.root / "reference"
+        message = constant_message()
+        lat = constant_message((0, 191, 1))
+        path.write_bytes(message + lat)
+        original = static_grid_digest(path, horizontal=True)
+        self.assertIsNotNone(original)
+        path.write_bytes(constant_message(created=51) + lat)
+        self.assertEqual(original, static_grid_digest(path, horizontal=True))
+        for offset in range(len(message)):
+            if 28 <= offset < 35 or 45 <= offset < 52:
+                continue
+            with self.subTest(offset=offset):
+                altered = bytearray(message)
+                altered[offset] ^= 1
+                path.write_bytes(altered + lat)
+                self.assertNotEqual(original, static_grid_digest(path, horizontal=True))
+
+    def test_unknown_incomplete_or_inconsistent_grids_fall_back_to_file_hash(self):
+        path = self.root / "reference"
+        grid = horizontal_grid()
+        for data in (b"", grid[:50], grid[:-1], grid + b"extra", constant_message(),
+                     grid + constant_message(), grid + constant_message((2, 0, 99)),
+                     grid + constant_message((2, 0, 4), hour=12), horizontal_grid(hour=24),
+                     grid + constant_message((2, 0, 4), created=60), grid[:-4] + b"0000"):
+            path.write_bytes(data)
+            self.assertIsNone(static_grid_digest(path, horizontal=True))
+        for offset in (7, 8, 22, 43, 71, 106, 143, 148, 158, 165, 169):
+            altered = bytearray(grid)
+            altered[offset] ^= 1
+            path.write_bytes(altered)
+            self.assertIsNone(static_grid_digest(path, horizontal=True))
+        path.write_bytes(heights())
+        self.assertIsNotNone(static_grid_digest(path, horizontal=False))
+        oversized = bytearray(grid)
+        oversized[73:77] = oversized[144:148] = b"\xff" * 4
+        path.write_bytes(oversized)
+        self.assertIsNone(static_grid_digest(path, horizontal=True))
+        stride = len(constant_message(level=1))
+        for data in (grid, heights()[:-stride], heights() + constant_message(level=81),
+                     constant_message(level=2) + heights()[stride:]):
+            path.write_bytes(data)
+            self.assertIsNone(static_grid_digest(path, horizontal=False))
 
     def test_unknown_and_alternate_static_assets_remain_shared(self):
         with mock.patch("importlib.metadata.distributions", return_value=[]):
