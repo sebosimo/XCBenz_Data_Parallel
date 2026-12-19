@@ -21,6 +21,8 @@ from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
+from .static_grid_digest import static_grid_digest
+
 PRODUCT_ROOTS = (
     "region_forecasts", "emagrams", "wind_maps", "sunshine_maps", "rain_maps",
     "sunrain_maps", "cloud_maps", "thermal_panels", "value_tiles/v1",
@@ -53,8 +55,8 @@ def generation_identities(
     """Bind each model to shared generation inputs and its own reference files.
 
     Only the known default model assets are separated. Unknown static files,
-    including alternate static directories, remain shared dependencies. Hash
-    every input once and retain full byte checks, including GRIB run metadata.
+    including alternate static directories, remain fully byte-hashed shared
+    dependencies. Unknown GRIB layouts also retain the full file digest.
     Diagnostics contain component digests, never private environment values.
     """
     sources = set(repo.glob("*.py"))
@@ -78,8 +80,12 @@ def generation_identities(
     static_by_model: dict[str, dict[str, str]] = {model: {} for model in MODEL_FIELDS}
     for path in sorted(static_files):
         name = path.relative_to(repo).as_posix()
-        file_hash = file_digest(path)
         owner = static_owners.get(name)
+        file_hash = None
+        if owner is not None:
+            file_hash = static_grid_digest(path, horizontal=path.name.startswith("horizontal_"))
+        if file_hash is None:
+            file_hash = file_digest(path)
         for model in MODEL_FIELDS:
             if owner is None or owner == model:
                 static_by_model[model][name] = file_hash
