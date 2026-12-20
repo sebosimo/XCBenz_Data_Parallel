@@ -680,6 +680,10 @@ class ValueTileGenerationTests(unittest.TestCase):
         self.assertIn("AddOutputFilterByType DEFLATE", staging)
         self.assertIn("AddOutputFilterByType BROTLI_COMPRESS", staging)
         self.assertIn("^/value-tiles-staging/web_exports/value_tiles/v1/", staging)
+        timing = next(line for line in production.splitlines() if 'Header set Timing-Allow-Origin' in line)
+        self.assertEqual(set(timing.split('"')[1].split(', ')), {
+            f"https://{prefix}xcbenz.{suffix}" for prefix in ("", "www.") for suffix in ("com", "ch", "de", "fr")
+        })
         self.assertIn("application/octet-stream .bin .xvt", production)
         self.assertIn("^/web_exports/value_tiles/v1/", production)
         self.assertIn("RemoveLanguage .br", production)

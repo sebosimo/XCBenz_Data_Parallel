@@ -2,6 +2,8 @@ Options -Indexes
 
 <IfModule mod_headers.c>
   Header set Access-Control-Allow-Origin "*"
+  # Let the public app distinguish network transfers from cached data.
+  Header set Timing-Allow-Origin "https://xcbenz.com, https://www.xcbenz.com, https://xcbenz.ch, https://www.xcbenz.ch, https://xcbenz.de, https://www.xcbenz.de, https://xcbenz.fr, https://www.xcbenz.fr"
   Header set Access-Control-Allow-Methods "GET, HEAD, OPTIONS"
   Header set Access-Control-Allow-Headers "Origin, Range, Accept, Content-Type"
   Header set Access-Control-Expose-Headers "Content-Range, Content-Length, Accept-Ranges"
